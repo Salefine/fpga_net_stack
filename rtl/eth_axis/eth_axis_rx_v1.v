@@ -41,7 +41,7 @@ THE SOFTWARE.
 module eth_axis_rx_v1 #
 (
     // Width of AXI stream interfaces in bits
-    parameter DATA_WIDTH = 8,
+    parameter DATA_WIDTH = 512,
     // Propagate tkeep signal
     // If disabled, tkeep assumed to be 1'b1
     parameter KEEP_ENABLE = (DATA_WIDTH>8),
@@ -133,8 +133,8 @@ reg [15:0] m_eth_type_reg = 16'd0, m_eth_type_next;
 reg busy_reg = 1'b0;
 reg error_header_early_termination_reg = 1'b0, error_header_early_termination_next;
 
-reg [DATA_WIDTH-1:0] save_axis_tdata_reg = 64'd0;
-reg [KEEP_WIDTH-1:0] save_axis_tkeep_reg = 8'd0;
+reg [DATA_WIDTH-1:0] save_axis_tdata_reg = {DATA_WIDTH{1'b0}};
+reg [KEEP_WIDTH-1:0] save_axis_tkeep_reg = {KEEP_WIDTH{1'b0}};
 reg save_axis_tlast_reg = 1'b0;
 reg save_axis_tuser_reg = 1'b0;
 

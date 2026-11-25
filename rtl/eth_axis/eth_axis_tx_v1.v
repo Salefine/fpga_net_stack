@@ -41,7 +41,7 @@ THE SOFTWARE.
 module eth_axis_tx_v1 #
 (
     // Width of AXI stream interfaces in bits
-    parameter DATA_WIDTH = 8,
+    parameter DATA_WIDTH = 512,
     // Propagate tkeep signal
     // If disabled, tkeep assumed to be 1'b1
     parameter KEEP_ENABLE = (DATA_WIDTH>8),

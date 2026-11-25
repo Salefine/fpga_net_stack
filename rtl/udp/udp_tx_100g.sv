@@ -20,7 +20,6 @@
 `default_nettype wire
 
 `include "define.svh"
-`include "axis_if.sv"
 
 module udp_tx_100g (
     input  logic [31:0]src_ip_addr,     //source ip address
@@ -87,6 +86,8 @@ localparam      WAKEUP_TIME         = (FIFO_MEMORY_TYPE == "auto") ? 0 : 2;
 localparam      WRITE_DATA_WIDTH    = WIDTH;  
 localparam      WR_DATA_COUNT_WIDTH = DEPTH + 1;
 
+logic udp_payload_fifo_rden_next;
+
 wire [WIDTH-1:0] udp_payload_init = {app_tx_axis_if.tlast,app_tx_axis_if.tvalid,app_tx_axis_if.tkeep,app_tx_axis_if.tdata};
 wire udp_payload_fifo_alfull;
 wire udp_payload_fifo_empty;
@@ -116,7 +117,7 @@ xpm_fifo_sync #(
       .WRITE_DATA_WIDTH     (WRITE_DATA_WIDTH    ),     
       .WR_DATA_COUNT_WIDTH  (WR_DATA_COUNT_WIDTH )    
 )udp_payload_fifo (
-      .sleep                (0            ), 
+      .sleep                (1'b0         ), 
       .injectdbiterr        (1'b0         ),
       .injectsbiterr        (1'b0         ), 
       .almost_full          (udp_payload_fifo_alfull),   
@@ -148,11 +149,16 @@ always_ff @(posedge clk)begin
                     2'b01: checksum_payload[k] <= calc_checksum(checksum_temp_load[k],
                                                 {app_tx_axis_if.tdata[k*16+:8],8'b0});
                     2'b10: checksum_payload[k] <= calc_checksum(checksum_temp_load[k],
-                                                {8'b0,app_tx_axis_if.tdata[k*16+:8]});
+                                                {8'b0,app_tx_axis_if.tdata[(k*2+1)*8+:8]});
                     2'b11: checksum_payload[k] <= calc_checksum(checksum_temp_load[k],
                                                 {app_tx_axis_if.tdata[k*16+:8], app_tx_axis_if.tdata[(k*2+1)*8+:8]});
                     default: checksum_payload[k] <= checksum_temp_load[k];
                 endcase
+            end
+            // the frame is closed: restart the per-lane accumulation so the
+            // next frame does not inherit this frame's partial sums
+            for (integer i = 0; i < 32; i = i + 1) begin
+                checksum_temp_load[i] <= 16'b0;
             end
         end
         else begin 
@@ -201,15 +207,15 @@ xpm_fifo_sync #(
       .PROG_EMPTY_THRESH    (PROG_EMPTY_THRESH   ),   
       .PROG_FULL_THRESH     (PROG_FULL_THRESH    ),   
       .RD_DATA_COUNT_WIDTH  (5 ),  
-      .READ_DATA_WIDTH      (512),   
+      .READ_DATA_WIDTH      (528),   
       .READ_MODE            ("std"               ),        
       .SIM_ASSERT_CHK       (SIM_ASSERT_CHK      ),        
       .USE_ADV_FEATURES     (USE_ADV_FEATURES    ), 
       .WAKEUP_TIME          (WAKEUP_TIME         ),          
-      .WRITE_DATA_WIDTH     (512),     
+      .WRITE_DATA_WIDTH     (528),     
       .WR_DATA_COUNT_WIDTH  (5 )    
 )udp_checksum_fifo (
-      .sleep        (0            ), 
+      .sleep        (1'b0         ), 
       .injectdbiterr(1'b0         ),
       .injectsbiterr(1'b0         ), 
       .almost_full  (udp_checksum_fifo_alful),   
@@ -248,11 +254,9 @@ logic [15:0] checksum_header8_next, checksum_header8_reg = 'b0;
 logic [15:0] checksum_header9_next, checksum_header9_reg = 'b0;
 logic [15:0] checksum_header10_next, checksum_header10_reg = 'b0;
 logic [15:0] checksum_header11_next, checksum_header11_reg = 'b0;
-logic [15:0] checksum_header12_next, checksum_header12_reg = 'b0;
+//logic [15:0] checksum_header12_next, checksum_header12_reg = 'b0;
 logic [15:0] checksum_payload_t_next[0:31];
 logic [15:0] checksum_payload_t_reg[0:31];
-logic [15:0] checksum_payload_next,checksum_payload_reg='b0;
-
 logic [15:0] checksum_payload_next, checksum_payload_reg   = 0;
 logic  udp_desc_fifo_wr_next,udp_desc_fifo_wr_reg = 'b0;
 logic [31:0] udp_desc_fifo_din = 'b0;
@@ -276,11 +280,13 @@ always_comb begin
     checksum_header8_next = checksum_header8_reg;
     checksum_header9_next = checksum_header9_reg;
     checksum_header10_next = checksum_header10_reg;
+    checksum_header11_next = checksum_header11_reg;
 
     checksum_payload_next = checksum_payload_reg;
     for (integer i = 0; i < 32 ; i++) begin
         checksum_payload_t_next[i] = checksum_payload_t_reg[i];
     end
+    udp_desc_fifo_wr_next = 'b0;
 
     case (cks_state_reg)
         IDLE: begin
@@ -365,7 +371,15 @@ always_comb begin
         end
 
         CAL4: begin
-            checksum_payload_next = calc_checksum(checksum_header11_reg,checksum_payload_t_reg[30]);
+            // final carry fold, then the one's complement of the sum with the
+            // RFC 768 all-ones substitution for a zero result
+            checksum_payload_next = ~calc_checksum(checksum_header11_reg,checksum_payload_t_reg[30]);
+            if (checksum_payload_next == 16'd0) begin
+                checksum_payload_next = 16'hFFFF;
+            end
+            // push the descriptor (udp length + checksum) for the packet builder
+            udp_desc_fifo_wr_next = 1'b1;
+            cks_state_next = IDLE;
         end
         default:begin end
     endcase
@@ -382,6 +396,15 @@ always_ff @(posedge clk) begin
         checksum_header3_reg <= 'b0;
         checksum_header4_reg <= 'b0;
         checksum_header5_reg <= 'b0;
+        checksum_header6_reg <= 'b0;
+        checksum_header7_reg <= 'b0;
+        checksum_header8_reg <= 'b0;
+        checksum_header9_reg <= 'b0;
+        checksum_header10_reg <= 'b0;
+        checksum_header11_reg <= 'b0;
+        for (integer i = 0; i < 32; i = i + 1) begin
+            checksum_payload_t_reg[i] <= 'b0;
+        end
 
         checksum_payload_reg <= 'b0;
         udp_desc_fifo_wr_reg <= 'b0;
@@ -396,6 +419,15 @@ always_ff @(posedge clk) begin
         checksum_header3_reg <= checksum_header3_next;
         checksum_header4_reg <= checksum_header4_next;
         checksum_header5_reg <= checksum_header5_next;
+        checksum_header6_reg <= checksum_header6_next;
+        checksum_header7_reg <= checksum_header7_next;
+        checksum_header8_reg <= checksum_header8_next;
+        checksum_header9_reg <= checksum_header9_next;
+        checksum_header10_reg <= checksum_header10_next;
+        checksum_header11_reg <= checksum_header11_next;
+        for (integer i = 0; i < 32; i = i + 1) begin
+            checksum_payload_t_reg[i] <= checksum_payload_t_next[i];
+        end
 
         checksum_payload_reg <= checksum_payload_next;
         udp_desc_fifo_wr_reg <= udp_desc_fifo_wr_next;
@@ -422,7 +454,7 @@ xpm_fifo_sync #(
       .WRITE_DATA_WIDTH     (32),     
       .WR_DATA_COUNT_WIDTH  (5 )    
 )udp_desc_fifo (
-      .sleep                (0            ), 
+      .sleep                (1'b0         ), 
       .injectdbiterr        (1'b0         ),
       .injectsbiterr        (1'b0         ), 
       .dout                 ({udp_desc_fifo_length,udp_desc_fifo_checksum}),      
@@ -436,26 +468,60 @@ xpm_fifo_sync #(
 );
 
 
-axis_if.master udp_tx_axis_init;
+//-------------------------------------------------------------------------------
+// output fifo: elastic buffer between the packet builder and the ip layer
+//-------------------------------------------------------------------------------
+localparam  OUTPUT_FIFO_ADDR_WIDTH = 8;
+
+
+axis_if udp_tx_axis_reg();
+
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+logic [511:0] out_fifo_wdata[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+logic [63:0]  out_fifo_wstrb[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+logic                      out_fifo_eop[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+
+logic [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_wr_ptr_reg = 0;
+logic [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_rd_ptr_reg = 0;
+
+wire out_fifo_full  = out_fifo_wr_ptr_reg == (out_fifo_rd_ptr_reg ^ {1'b1, {OUTPUT_FIFO_ADDR_WIDTH{1'b0}}});
+wire out_fifo_empty = out_fifo_wr_ptr_reg == out_fifo_rd_ptr_reg;
+
+// the builder may hand over one beat per cycle as long as the output fifo
+// has room left; a full output fifo stalls the builder (backpressure)
+wire tx_beat_ready = ~out_fifo_full;
+
+//-------------------------------------------------------------------------------
+// udp header + payload packer
+//-------------------------------------------------------------------------------
+axis_if udp_tx_axis_init();
 
 typedef enum logic [4:0]{
-    IDLE = 5'b00001,
-    WAIT = 5'b00010,
-    DAT0 = 5'b00100,
-    DAT1 = 5'b01000,
-    DAT2 = 5'b10000
+    TX_IDLE = 5'b00001,
+    TX_WAIT = 5'b00010,
+    TX_DAT0 = 5'b00100,     // first beat: 8-byte udp header + first 56 payload bytes
+    TX_DAT1 = 5'b01000,     // steady state: 8 residual bytes + next 56 payload bytes
+    TX_DAT2 = 5'b10000      // closing beat: the residual bytes alone
 }tx_state_t;
 
-tx_state_t tx_state_next,tx_state_reg=IDLE;
-logic fifo_tdata  = udp_payload_fifo_dout[511:0];
-logic fifo_tkeep  = udp_payload_fifo_dout[575:512];
-logic fifo_tvalid = udp_payload_fifo_dout[576];
-logic fifo_tlast  = udp_payload_fifo_dout[577];
+tx_state_t tx_state_next,tx_state_reg = TX_IDLE;
+wire [511:0]fifo_tdata  = udp_payload_fifo_dout[511:0];
+wire [63:0]fifo_tkeep  = udp_payload_fifo_dout[575:512];
+wire fifo_tvalid = udp_payload_fifo_dout[576];
+wire fifo_tlast  = udp_payload_fifo_dout[577];
 
-logic fifo_tdata_reg = 'b0  
-logic fifo_tkeep_reg = 'b0; 
-logic fifo_tvalid_reg= 'b0;   
-logic fifo_tlast_reg = 'b0;  
+// a payload beat is 512 bit wide while the 8-byte udp header shifts the frame
+// by one 64-bit word, so the upper eight bytes of every consumed beat have to
+// be carried over into the next output beat
+logic [63:0] fifo_residual_data_next = 'b0, fifo_residual_data_reg = 'b0;
+logic [7:0]  fifo_residual_keep_next = 'b0, fifo_residual_keep_reg = 'b0;
+
+// the frame ends inside the current beat when the payload is done and the
+// upper eight bytes of the beat are unused, otherwise one residual beat follows
+wire fifo_tlast_in_beat    = fifo_tlast & ~(|fifo_tkeep[63:56]);
+wire fifo_tlast_needs_tail = fifo_tlast &  (|fifo_tkeep[63:56]);
 
 always_comb begin 
     udp_tx_axis_init.tvalid = 0;
@@ -466,103 +532,128 @@ always_comb begin
     udp_desc_dout_rden_next = 'b0;
     udp_payload_fifo_rden_next = 'b0;
 
+    fifo_residual_data_next = fifo_residual_data_reg;
+    fifo_residual_keep_next = fifo_residual_keep_reg;
+
     tx_state_next = tx_state_reg;
 
     case(tx_state_reg)
-        IDLE : begin 
+        TX_IDLE : begin 
             if (~udp_desc_fifo_empty) begin
-                tx_state_next = WAIT;
+                tx_state_next = TX_WAIT;
                 udp_desc_dout_rden_next = 1'b1;
             end else begin
-                tx_state_next = IDLE;
+                tx_state_next = TX_IDLE;
             end
         end
 
-        // wait for downstream ready and payload availability; desc
-        // length/checksum are already valid in this state
-        WAIT : begin 
-            if (udp_tx_axis_init.tready && !udp_payload_fifo_empty) begin
-                tx_state_next = DAT0;
+        // wait for the payload of the desc that was just read; length and
+        // checksum are valid on udp_desc_fifo_* from here on
+        TX_WAIT : begin 
+            if (fifo_tvalid && !udp_payload_fifo_empty) begin
+                tx_state_next = TX_DAT0;
             end else begin
-                tx_state_next = WAIT;
+                tx_state_next = TX_WAIT;
             end
         end
 
-        DAT0 : begin 
+        // 8-byte udp header followed by the first 56 payload bytes; the beat
+        // is held until the output fifo accepts it
+        TX_DAT0 : begin 
             udp_tx_axis_init.tdata[63:0] = {
                 udp_desc_fifo_checksum[7:0], udp_desc_fifo_checksum[15:8],
                 udp_desc_fifo_length[7:0],   udp_desc_fifo_length[15:8],
                 udp_dst_port[7:0],           udp_dst_port[15:8],
                 udp_src_port[7:0],           udp_src_port[15:8]                
-            }
+            };
             udp_tx_axis_init.tkeep[7:0] = 8'hff;
-            udp_tx_axis_init.tvalid = 1'b1;
-            if(~|fifo_tkeep[63:56] & fifo_tlast)begin 
-                udp_tx_axis_init.tdata[511:8] = fifo_tdata[447:0];
-                udp_tx_axis_init.tkeep[63:8] = fifo_tkeep[55:0];
-                udp_tx_axis_init.tlast = 1'b1;
-                tx_state_next = IDLE;
-            end else begin 
-                udp_tx_axis_init.tdata[511:8] = fifo_tdata[447:0];
-                udp_tx_axis_init.tkeep[63:8] = fifo_tkeep[55:0];
-                udp_tx_axis_init.tlast = 1'b0;
-                tx_state_next = IDLE;
+            udp_tx_axis_init.tdata[511:64] = fifo_tdata[447:0];
+            udp_tx_axis_init.tkeep[63:8] = fifo_tkeep[55:0];
+            udp_tx_axis_init.tlast = fifo_tlast_in_beat;
+            udp_tx_axis_init.tvalid = fifo_tvalid;
+            if (udp_tx_axis_init.tvalid && tx_beat_ready) begin
+                // pop exactly one payload beat per accepted output beat
+                udp_payload_fifo_rden_next = 1'b1;
+                fifo_residual_data_next = fifo_tdata[511:448];
+                fifo_residual_keep_next = fifo_tkeep[63:56];
+                if (fifo_tlast_needs_tail) begin
+                    tx_state_next = TX_DAT2;
+                end else if (fifo_tlast_in_beat) begin
+                    tx_state_next = TX_IDLE;
+                end else begin
+                    tx_state_next = TX_DAT1;
+                end
+            end else begin
+                tx_state_next = TX_DAT0;
             end
-            
         end
 
-        DAT1 : begin 
-
+        // steady state: prepend the residual of the previous beat and pop one
+        // payload beat per accepted output beat, so nothing is lost while the
+        // output fifo is full
+        TX_DAT1 : begin 
+            udp_tx_axis_init.tkeep[7:0] = fifo_residual_keep_reg;
+            udp_tx_axis_init.tdata[63:0] = fifo_residual_data_reg;
+            udp_tx_axis_init.tkeep[63:8] = fifo_tkeep[55:0];
+            udp_tx_axis_init.tdata[511:64] = fifo_tdata[447:0];
+            udp_tx_axis_init.tlast = fifo_tlast_in_beat;
+            udp_tx_axis_init.tvalid = fifo_tvalid;
+            if (udp_tx_axis_init.tvalid && tx_beat_ready) begin
+                udp_payload_fifo_rden_next = 1'b1;
+                fifo_residual_data_next = fifo_tdata[511:448];
+                fifo_residual_keep_next = fifo_tkeep[63:56];
+                if (fifo_tlast_needs_tail) begin
+                    tx_state_next = TX_DAT2;
+                end else if (fifo_tlast_in_beat) begin
+                    tx_state_next = TX_IDLE;
+                end else begin
+                    tx_state_next = TX_DAT1;
+                end
+            end else begin
+                tx_state_next = TX_DAT1;
+            end
         end
 
-        DAT2 : begin 
-
+        // closing beat holding only the residual bytes, its keep pattern marks
+        // the real end of the frame
+        TX_DAT2 : begin 
+            udp_tx_axis_init.tdata[63:0] = fifo_residual_data_reg;
+            udp_tx_axis_init.tkeep[7:0] = fifo_residual_keep_reg;
+            udp_tx_axis_init.tvalid = 1'b1;
+            udp_tx_axis_init.tlast = 1'b1;
+            if (tx_beat_ready) begin
+                tx_state_next = TX_IDLE;
+            end else begin
+                tx_state_next = TX_DAT2;
+            end
         end
+
+        default: begin end
     endcase
 end
 
 always_ff @(posedge clk) begin
     if (rst) begin
-        ip_state_reg <= IP_PACKET_IDLE;
+        tx_state_reg <= TX_IDLE;
         udp_desc_dout_rden_reg <= 'b0;
-
-        fifo_tdata_reg <= 'b0;
-        
+        fifo_residual_data_reg <= 'b0;
+        fifo_residual_keep_reg <= 'b0;
     end else begin
-        ip_state_reg <= ip_state_next;
+        tx_state_reg <= tx_state_next;
         udp_desc_dout_rden_reg <= udp_desc_dout_rden_next;
-
-        fifo_tdata_reg <= fifo_tdata_next;
+        fifo_residual_data_reg <= fifo_residual_data_next;
+        fifo_residual_keep_reg <= fifo_residual_keep_next;
     end
 end
 
 //-------------------------------------------------------------------------------
-
-localparam  OUTPUT_FIFO_ADDR_WIDTH = 8;
-
-
-axis_if.master udp_tx_axis_reg;
-
-(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
-logic [63:0] out_fifo_wdata[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
-(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
-logic [7:0]  out_fifo_wstrb[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
-(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
-logic                      out_fifo_eop[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
-
-logic [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_wr_ptr_reg = 0;
-logic [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_rd_ptr_reg = 0;
-
-logic out_fifo_full = out_fifo_wr_ptr_reg == (out_fifo_rd_ptr_reg ^ {1'b1, {OUTPUT_FIFO_ADDR_WIDTH{1'b0}}});
-logic out_fifo_empty = out_fifo_wr_ptr_reg == out_fifo_rd_ptr_reg;
-
-assign udp_tx_axis_init.tready = !out_fifo_full;
-
+// output fifo write/read stage
+//-------------------------------------------------------------------------------
 
 always_ff @(posedge clk) begin
     udp_tx_axis_reg.tvalid  <= udp_tx_axis_reg.tvalid  && !udp_tx_axis_if.tready;
 
-    if (!out_fifo_full && udp_tx_axis_init.tvalid) begin
+    if (tx_beat_ready && udp_tx_axis_init.tvalid) begin
         out_fifo_wdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= udp_tx_axis_init.tdata;
         out_fifo_wstrb[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= udp_tx_axis_init.tkeep;
         out_fifo_eop[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]]   <= udp_tx_axis_init.tlast;     

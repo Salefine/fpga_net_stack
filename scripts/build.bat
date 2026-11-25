@@ -16,7 +16,9 @@ rem    1. create example\BOARD\fpga and example\BOARD\rtl
 rem    2. add board sources (rtl\*.v / *.sv, top module "fpga")
 rem       and constraints (example\BOARD\*.xdc, *.tcl)
 rem    3. add the board's part number (and transceiver preset, if the
-rem       part has no GTY transceivers) to :board_cfg below
+rem       part has no GTY transceivers) to :board_cfg below. Versal
+rem       parts (xcvc*) automatically select the Versal flow (CIPS +
+rem       gtwiz_versal), where GT_PRESET is the wizard INTF0_PRESET.
 rem
 rem  Usage:
 rem    build.bat                    board menu, then open project (GUI)
@@ -29,7 +31,7 @@ rem
 rem  Targets:
 rem    fpga    create/restore the Vivado project (Vivado batch mode)
 rem    open    open the project in the Vivado GUI (default)
-rem    clean   delete generated Vivado files (keeps all sources)
+rem    clean   wipe the project folder (everything except the Makefile)
 rem    help    show this help
 rem
 rem  Linux: use the Makefile in example\BOARD\fpga instead.
@@ -175,21 +177,20 @@ rem GUI is closed.
 call "%VIVADO%" "%PROJ_DIR%\fpga.xpr"
 exit /b %ERRORLEVEL%
 
-rem ---- clean generated files ------------------------------------
+rem ---- wipe the project folder (keep only the Makefile) ----------
 :clean
-echo Cleaning %PROJ_DIR%
-for %%F in (fpga.xpr fpga.srcs fpga.gen fpga.runs fpga.cache fpga.hw fpga.ip_user_files fpga.sim) do (
-    if exist "%PROJ_DIR%\%%F\" (
-        echo Removing %%F
-        rd /s /q "%PROJ_DIR%\%%F"
-    ) else if exist "%PROJ_DIR%\%%F" (
-        echo Removing %%F
-        del /f /q "%PROJ_DIR%\%%F"
+echo Cleaning %PROJ_DIR% - everything except the Makefile
+for /f "delims=" %%H in ('dir /a /b "%PROJ_DIR%" 2^>nul') do (
+    if not "%%H"=="Makefile" (
+        if exist "%PROJ_DIR%\%%H\" (
+            echo Removing directory %%H
+            rd /s /q "%PROJ_DIR%\%%H"
+        ) else (
+            echo Removing %%H
+            del /f /q /a "%PROJ_DIR%\%%H"
+        )
     )
 )
-if exist "%PROJ_DIR%\.Xil" rd /s /q "%PROJ_DIR%\.Xil"
-del /f /q "%PROJ_DIR%\vivado*.jou" >nul 2>&1
-del /f /q "%PROJ_DIR%\vivado*.log" >nul 2>&1
 echo Done.
 exit /b 0
 
@@ -210,8 +211,10 @@ exit /b 0
 rem ---- per-board configuration ----------------------------------
 :board_cfg
 rem Sets PART (Vivado part number, required), GT_PRESET (gtwizard
-rem 10GBASE-R preset, must match the transceiver type of the part) and
-rem GT_QUAD (xxv_ethernet CONFIG.GT_GROUP_SELECT, empty = IP default).
+rem 10GBASE-R preset, must match the transceiver type of the part;
+rem the gtwiz_versal INTF0_PRESET on Versal) and GT_QUAD (xxv_ethernet
+rem CONFIG.GT_GROUP_SELECT, empty = IP default, unused on Versal).
+rem The embedded Tcl switches to the Versal flow for "xcvc*" parts.
 rem Keep the names here identical to the example\BOARD folder names.
 set "PART="
 set "GT_PRESET=GTY-10GBASE-R"
@@ -237,6 +240,13 @@ rem ZCU106 (Zynq UltraScale+ MPSoC ZU7EV) has GTH transceivers only
 if /i "%~1"=="zcu106" (
     set "PART=xczu7ev-ffvc1156-2-e"
     set "GT_PRESET=GTH-10GBASE-R"
+)
+rem VCK190 (Versal AI Core XCVC1902, Vivado 2024.2+): Versal flow - the
+rem Tcl creates CIPS (JTAG boot) plus gtwiz_versal with the 10G Ethernet
+rem preset; the SFP+ cage uses lane 2 of quad X1Y0 (see board rtl)
+if /i "%~1"=="vck190" (
+    set "PART=xcvc1902-vsva2197-2MP-e-S"
+    set "GT_PRESET=GTY-Ethernet_10G"
 )
 goto :eof
 
@@ -288,7 +298,7 @@ echo.
 echo Targets:
 echo   fpga    create/restore the Vivado project (Vivado batch mode)
 echo   open    open the project in the Vivado GUI (default)
-echo   clean   delete generated Vivado files (keeps all sources)
+echo   clean   wipe the project folder (everything except the Makefile)
 echo   help    show this help
 echo.
 echo Boards currently available:
@@ -315,13 +325,26 @@ set gt_quad     ""
 if {$argc >= 4} { set gt_quad [lindex $argv 3] }
 set repo_root   [file normalize [file join $project_dir .. .. ..]]
 
-# Deterministic rebuild: drop any previous project artifacts
-foreach item {fpga.xpr fpga.srcs fpga.gen fpga.runs fpga.cache fpga.hw fpga.ip_user_files fpga.sim} {
-    set p [file join $project_dir $item]
-    if {[file exists $p]} { file delete -force $p }
+# Deterministic rebuild: wipe the project folder, keeping only the
+# Makefile - everything else in there is a build artifact.
+set wipe_list [concat \
+    [glob -nocomplain -directory $project_dir *] \
+    [glob -nocomplain -directory $project_dir .*]]
+foreach item $wipe_list {
+    set tail [file tail $item]
+    if {$tail eq "Makefile" || $tail eq "." || $tail eq ".."} continue
+    file delete -force $item
 }
 
 create_project fpga $project_dir -part $part -force
+
+# Family selection: Versal parts ("xcvc*" etc.) use the Versal flow -
+# CIPS plus the gtwiz_versal wizard - instead of gtwizard_ultrascale.
+# On Versal gt_preset is the wizard INTF0_PRESET and gt_quad is unused.
+set ip_family "ultrascale"
+if {[string match -nocase xcvc* $part] || [string match -nocase xcvp* $part] || [string match -nocase xcvm* $part]} {
+    set ip_family "versal"
+}
 
 # ---- Network stack RTL (repo root rtl/) ------------------------------------
 set rtl_files [list]
@@ -392,42 +415,88 @@ update_compile_order -fileset sources_1
 set_property top fpga [current_fileset]
 update_compile_order -fileset sources_1
 
-# ---- GT transceiver wizard: full (channel 0 + common) -----------------------
-# Preset comes from the board table (GTY-10GBASE-R for UltraScale+ GTY parts,
-# GTH-10GBASE-R for GTH-only parts such as ZU7EV); qpll0lock_out is
-# additionally enabled because eth_xcvr_phy_wrapper connects it.
-create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -module_name eth_xcvr_gt_full
-set_property CONFIG.preset $gt_preset [get_ips eth_xcvr_gt_full]
-set_property -dict [list \
-    CONFIG.FREERUN_FREQUENCY {125} \
-    CONFIG.LOCATE_RX_USER_CLOCKING {CORE} \
-    CONFIG.LOCATE_TX_USER_CLOCKING {CORE} \
-    CONFIG.RX_USER_DATA_WIDTH {64} \
-    CONFIG.TX_USER_DATA_WIDTH {64} \
-    CONFIG.ENABLE_OPTIONAL_PORTS {qpll0lock_out} \
-] [get_ips eth_xcvr_gt_full]
-generate_target all [get_files eth_xcvr_gt_full.xci]
-# Inline synthesis for the wizard (OOC checkpoint breaks top-level elaboration)
-set_property GENERATE_SYNTH_CHECKPOINT 0 [get_files eth_xcvr_gt_full.xci]
-update_compile_order -fileset sources_1
+if {$ip_family eq "versal"} {
+    # ---- Versal CIPS: PS/PMC and boot configuration -----------------------------
+    # cips_ctl is instantiated unconnected in the board fpga.sv; it carries the
+    # Versal boot/device configuration required by the Versal flow.
+    create_ip -name versal_cips -vendor xilinx.com -library ip -module_name cips_ctl
+    set_property -dict [list \
+      CONFIG.BOOT_MODE {JTAG Boot} \
+      CONFIG.DEBUG_MODE {JTAG} \
+      CONFIG.DESIGN_MODE {0} \
+      CONFIG.DEVICE_INTEGRITY_MODE {Sysmon temperature voltage and external IO monitoring} \
+      CONFIG.PS_BOARD_INTERFACE {Custom} \
+    ] [get_ips cips_ctl]
+    # Generate the CIPS block design up front so the restored project is
+    # synthesis-ready (generation on demand would also work at synth time).
+    generate_target all [get_files cips_ctl.xci]
+    update_compile_order -fileset sources_1
 
-# ---- GT transceiver wizard: channel only ------------------------------------
-create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -module_name eth_xcvr_gt_channel
-set_property CONFIG.preset $gt_preset [get_ips eth_xcvr_gt_channel]
-set_property -dict [list \
-    CONFIG.FREERUN_FREQUENCY {125} \
-    CONFIG.LOCATE_COMMON {EXAMPLE_DESIGN} \
-    CONFIG.LOCATE_RX_USER_CLOCKING {CORE} \
-    CONFIG.LOCATE_TX_USER_CLOCKING {CORE} \
-    CONFIG.RX_USER_DATA_WIDTH {64} \
-    CONFIG.TX_USER_DATA_WIDTH {64} \
-] [get_ips eth_xcvr_gt_channel]
-generate_target all [get_files eth_xcvr_gt_channel.xci]
-set_property GENERATE_SYNTH_CHECKPOINT 0 [get_files eth_xcvr_gt_channel.xci]
-update_compile_order -fileset sources_1
+    # ---- Versal GT wizard full: quad and channel in a single IP -----------------
+    # Preset comes from the board table (GTY-Ethernet_10G for the VCK190 SFP+
+    # cage); lane 2 of quad 0 is enabled, master clocks on RX2/TX2, and the
+    # 156.25 MHz reference clock is set through INTF0_GT_SETTINGS.
+    create_ip -name gtwiz_versal -vendor xilinx.com -library ip -module_name eth_xcvr_gt_full
+    set_property -dict [list \
+      CONFIG.INTF0_GT_SETTINGS {LR0_SETTINGS {RX_REFCLK_FREQUENCY 156.25 TX_REFCLK_FREQUENCY 156.25}} \
+      CONFIG.INTF0_NO_OF_LANES {1} \
+      CONFIG.INTF0_PRESET $gt_preset \
+      CONFIG.LOCATE_BUFG {CORE} \
+      CONFIG.QUAD0_PROT0_LANES {1} \
+      CONFIG.QUAD0_PROT0_RX0_EN {false} \
+      CONFIG.QUAD0_PROT0_RX1_EN {false} \
+      CONFIG.QUAD0_PROT0_RX3_EN {false} \
+      CONFIG.QUAD0_PROT0_RXMSTCLK {RX2} \
+      CONFIG.QUAD0_PROT0_TX0_EN {false} \
+      CONFIG.QUAD0_PROT0_TX1_EN {false} \
+      CONFIG.QUAD0_PROT0_TX3_EN {false} \
+      CONFIG.QUAD0_PROT0_TXMSTCLK {TX2} \
+    ] [get_ips eth_xcvr_gt_full]
+    generate_target all [get_files eth_xcvr_gt_full.xci]
+    set_property GENERATE_SYNTH_CHECKPOINT 0 [get_files eth_xcvr_gt_full.xci]
+    update_compile_order -fileset sources_1
+} else {
+    # ---- GT transceiver wizard: full (channel 0 + common) -----------------------
+    # Preset comes from the board table (GTY-10GBASE-R for UltraScale+ GTY parts,
+    # GTH-10GBASE-R for GTH-only parts such as ZU7EV); qpll0lock_out is
+    # additionally enabled because eth_xcvr_phy_wrapper connects it.
+    create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -module_name eth_xcvr_gt_full
+    set_property CONFIG.preset $gt_preset [get_ips eth_xcvr_gt_full]
+    set_property -dict [list \
+        CONFIG.FREERUN_FREQUENCY {125} \
+        CONFIG.LOCATE_RX_USER_CLOCKING {CORE} \
+        CONFIG.LOCATE_TX_USER_CLOCKING {CORE} \
+        CONFIG.RX_USER_DATA_WIDTH {64} \
+        CONFIG.TX_USER_DATA_WIDTH {64} \
+        CONFIG.ENABLE_OPTIONAL_PORTS {qpll0lock_out} \
+    ] [get_ips eth_xcvr_gt_full]
+    generate_target all [get_files eth_xcvr_gt_full.xci]
+    # Inline synthesis for the wizard (OOC checkpoint breaks top-level elaboration)
+    set_property GENERATE_SYNTH_CHECKPOINT 0 [get_files eth_xcvr_gt_full.xci]
+    update_compile_order -fileset sources_1
+
+    # ---- GT transceiver wizard: channel only ------------------------------------
+    create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -module_name eth_xcvr_gt_channel
+    set_property CONFIG.preset $gt_preset [get_ips eth_xcvr_gt_channel]
+    set_property -dict [list \
+        CONFIG.FREERUN_FREQUENCY {125} \
+        CONFIG.LOCATE_COMMON {EXAMPLE_DESIGN} \
+        CONFIG.LOCATE_RX_USER_CLOCKING {CORE} \
+        CONFIG.LOCATE_TX_USER_CLOCKING {CORE} \
+        CONFIG.RX_USER_DATA_WIDTH {64} \
+        CONFIG.TX_USER_DATA_WIDTH {64} \
+    ] [get_ips eth_xcvr_gt_channel]
+    generate_target all [get_files eth_xcvr_gt_channel.xci]
+    set_property GENERATE_SYNTH_CHECKPOINT 0 [get_files eth_xcvr_gt_channel.xci]
+    update_compile_order -fileset sources_1
+}
 
 #-------------------------VIO IP------------------------------------------------------
-create_ip -name vio -vendor xilinx.com -library ip -module_name vio_ip_cfg
+# The legacy "vio" IP name is not accessible for Versal parts - use the
+# canonical "axis_vio" core name there (same IP, same parameters).
+set vio_ip_name "vio"
+if {$ip_family eq "versal"} { set vio_ip_name "axis_vio" }
+create_ip -name $vio_ip_name -vendor xilinx.com -library ip -module_name vio_ip_cfg
 set_property -dict [list \
   CONFIG.C_NUM_PROBE_IN {2} \
   CONFIG.C_NUM_PROBE_OUT {10} \

@@ -20,7 +20,7 @@
 `default_nettype none
 
 module eth_axis_layer #(
-    parameter DATA_WIDTH = 64,
+    parameter DATA_WIDTH = 512,
     // Propagate tkeep signal
     // If disabled, tkeep assumed to be 1'b1
     parameter KEEP_ENABLE = (DATA_WIDTH>8),

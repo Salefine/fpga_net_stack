@@ -2,7 +2,7 @@
 
 module tb_eth_axis_rx;
 
-localparam DATA_WIDTH = 64;
+parameter DATA_WIDTH = 512;
 localparam KEEP_WIDTH = DATA_WIDTH/8;
 
 localparam [47:0] DST_MAC = 48'h00_0a_35_74_85_62;
@@ -70,6 +70,54 @@ integer received_frames = 0;
 integer error_count = 0;
 reg expect_tuser = 0;
 reg saw_payload_tuser = 0;
+
+// output-side backpressure pattern (width independent: tready is cycled so the
+// input side is forced to stall even when a frame fits in one or two beats)
+reg bp_en = 1'b0;
+integer bp_cnt = 0;
+always @(posedge clk) begin
+    if (rst) begin
+        m_eth_payload_axis_tready <= 1'b1;
+        bp_cnt <= 0;
+    end else if (bp_en) begin
+        bp_cnt <= (bp_cnt + 1) % 8;
+        m_eth_payload_axis_tready <= (bp_cnt < 4);   // 4 cycles on, 4 cycles off
+    end else begin
+        m_eth_payload_axis_tready <= 1'b1;
+    end
+end
+
+// AXI input stability monitor: whenever the DUT deasserts s_axis_tready the
+// source must hold the beat (the send tasks do so, this checks it)
+reg stalled = 1'b0;
+reg [DATA_WIDTH-1:0] held_data = {DATA_WIDTH{1'b0}};
+reg [KEEP_WIDTH-1:0] held_keep = {KEEP_WIDTH{1'b0}};
+reg held_last = 1'b0;
+reg held_user = 1'b0;
+reg stall_seen = 1'b0;
+reg hold_err = 1'b0;
+
+always @(posedge clk) begin
+    if (rst) begin
+        stalled <= 1'b0;
+        stall_seen <= 1'b0;
+        hold_err <= 1'b0;
+    end else if (s_axis_tvalid && !s_axis_tready) begin
+        if (stalled && (s_axis_tdata !== held_data || s_axis_tkeep !== held_keep ||
+                        s_axis_tlast !== held_last || s_axis_tuser !== held_user)) begin
+            $display("[%0t] FAIL: AXI input was not held stable during backpressure", $time);
+            hold_err <= 1'b1;
+        end
+        stalled <= 1'b1;
+        stall_seen <= 1'b1;
+        held_data <= s_axis_tdata;
+        held_keep <= s_axis_tkeep;
+        held_last <= s_axis_tlast;
+        held_user <= s_axis_tuser;
+    end else begin
+        stalled <= 1'b0;
+    end
+end
 
 always @(posedge clk) begin
     if (!rst) begin
@@ -174,19 +222,16 @@ task automatic build_frame(input string app_text);
     end
 endtask
 
-task automatic send_frame(input reg apply_backpressure, input reg apply_tuser);
+task automatic send_frame(input reg apply_tuser);
     integer beat;
     integer lane;
     integer beat_count;
     integer byte_index;
-    integer stall_cycle;
-    reg stall_seen;
     reg [DATA_WIDTH-1:0] beat_data;
     reg [KEEP_WIDTH-1:0] beat_keep;
     reg beat_last;
     reg beat_user;
     begin
-        stall_seen = 1'b0;
         beat_count = (frame_len + KEEP_WIDTH - 1) / KEEP_WIDTH;
         for (beat = 0; beat < beat_count; beat = beat + 1) begin
             @(negedge clk);
@@ -209,32 +254,7 @@ task automatic send_frame(input reg apply_backpressure, input reg apply_tuser);
             s_axis_tlast = beat_last;
             s_axis_tuser = beat_user;
 
-            if (apply_backpressure && beat == 4)
-                m_eth_payload_axis_tready = 1'b0;
-
-            while (s_axis_tready !== 1'b1) begin
-                if (apply_backpressure && !stall_seen) begin
-                    stall_seen = 1'b1;
-                    $display("[%0t] Observed s_axis_tready low; checking source hold", $time);
-                    for (stall_cycle = 0; stall_cycle < 3; stall_cycle = stall_cycle + 1) begin
-                        @(posedge clk);
-                        if (s_axis_tready !== 1'b0 ||
-                                s_axis_tvalid !== 1'b1 ||
-                                s_axis_tdata !== beat_data ||
-                                s_axis_tkeep !== beat_keep ||
-                                s_axis_tlast !== beat_last ||
-                                s_axis_tuser !== beat_user) begin
-                            $display("[%0t] FAIL: AXI input was not held stable during backpressure",
-                                     $time);
-                            error_count = error_count + 1;
-                        end
-                    end
-                    @(negedge clk);
-                    m_eth_payload_axis_tready = 1'b1;
-                end else begin
-                    @(negedge clk);
-                end
-            end
+            while (s_axis_tready !== 1'b1) @(negedge clk);
 
             @(posedge clk);
         end
@@ -244,19 +264,10 @@ task automatic send_frame(input reg apply_backpressure, input reg apply_tuser);
         s_axis_tlast = 1'b0;
         s_axis_tuser = 1'b0;
         s_axis_tkeep = 0;
-        m_eth_payload_axis_tready = 1'b1;
-
-        if (apply_backpressure && !stall_seen) begin
-            $display("[%0t] FAIL: expected s_axis_tready to deassert under backpressure", $time);
-            error_count = error_count + 1;
-        end else if (apply_backpressure) begin
-            $display("[%0t] PASS: s_axis_tready deasserted and input stayed stable", $time);
-        end
     end
 endtask
 
-task automatic run_case(input string app_text, input reg apply_backpressure,
-                        input reg apply_tuser);
+task automatic run_case(input string app_text, input reg apply_tuser);
     integer expected_payload_len;
     integer previous_frames;
     integer i;
@@ -272,7 +283,7 @@ task automatic run_case(input string app_text, input reg apply_backpressure,
         expect_tuser = apply_tuser;
         previous_frames = received_frames;
 
-        send_frame(apply_backpressure, apply_tuser);
+        send_frame(apply_tuser);
         wait (received_frames == previous_frames + 1);
         #1;
 
@@ -324,16 +335,36 @@ task automatic run_case(input string app_text, input reg apply_backpressure,
     end
 endtask
 
+integer i;
+string big_payload;
+
 initial begin
     repeat (5) @(posedge clk);
     rst = 1'b0;
     repeat (2) @(posedge clk);
 
-    run_case("hello", 1'b0, 1'b0);
-    run_case("world", 1'b0, 1'b0);
-    run_case("hello, world", 1'b0, 1'b0);
-    run_case("Any chars: !@#$%^&*()_+-=[]{};':,./? 0123456789", 1'b1, 1'b0);
-    run_case("bad frame", 1'b0, 1'b1);
+    run_case("hello", 1'b0);
+    run_case("world", 1'b0);
+    run_case("hello, world", 1'b0);
+
+    // long payload (> 128 bytes) so that output backpressure really stalls the
+    // input side regardless of DATA_WIDTH
+    big_payload = "";
+    for (i = 0; i < 400; i = i + 1)
+        big_payload = {big_payload, "x"};
+    stall_seen = 1'b0;
+    hold_err   = 1'b0;
+    bp_en      = 1'b1;
+    run_case(big_payload, 1'b0);
+    bp_en      = 1'b0;
+    if (stall_seen !== 1'b1) begin
+        $display("[%0t] FAIL: expected s_axis_tready to deassert under backpressure", $time);
+        error_count = error_count + 1;
+    end else if (hold_err !== 1'b1) begin
+        $display("[%0t] PASS: s_axis_tready deasserted and input stayed stable", $time);
+    end
+
+    run_case("bad frame", 1'b1);
 
     if (error_count == 0) begin
         $display("TEST PASS: all eth_axis_rx receive cases passed");

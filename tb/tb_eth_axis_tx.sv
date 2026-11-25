@@ -1,33 +1,37 @@
 `timescale 1ns / 1ps
 
 /*
- * SystemVerilog testbench for verilog-ethernet rtl/eth_axis_tx.v (self-checking)
+ * SystemVerilog testbench for rtl/eth_axis/eth_axis_tx_v1.v (self-checking)
  *
- * eth_axis_tx prepends a 14-byte Ethernet header (given on parallel inputs) to
- * an AXIS payload and streams the complete frame on m_axis.
+ * eth_axis_tx_v1 prepends a 14-byte Ethernet header (given as a plain
+ * descriptor without valid/ready handshake, sampled on the first payload
+ * beat) to an AXIS payload and streams the complete frame on m_axis.
+ * The module does not pad short frames, so MIN_PAYLOAD is 0 below.
  *
  * Scenario (same addresses as tb_arp):
  *   local  : IP 192.168.1.24, MAC 00:0a:35:13:45:71
  *   remote : IP 192.168.1.33, MAC 00:0a:35:72:23:12
  *
  * Tests:
- *   1. ARP request frame first (broadcast, ethertype 0x0806, 28-byte ARP packet)
- *        -> 28 B < 46 B minimum: frame zero-padded to 60 bytes, verified
- *           field by field including the pad bytes
+ *   1. ARP request frame first (broadcast, ethertype 0x0806, 28-byte ARP
+ *      packet) -> 42-byte frame verified field by field
  *   2. 4 data frames (dst=remote MAC, ethertype 0x0800), each 1024 bytes =
  *      256 int (32-bit) words; word value increments across ALL frames
  *      (0..255, 256..511, 512..767, 768..1023), big-endian byte order
- *      -> already >= minimum, no padding, frame length stays 1038
+ *      -> frame length 1038
  *   3. short data frame (20-byte payload = 5 int words continuing the
- *      counter at 1024..1028) -> padded to 60 bytes, pad bytes zero
+ *      counter at 1024..1028)
  *   4. busy asserted during transfer, deasserted when idle
  *   5. output tuser clean; m_axis backpressure applied to data frames 2..4
+ *
+ * DATA_WIDTH defaults to 512 bit (64 byte lanes); override with
+ *   xelab tb_eth_axis_tx -generic_top "DATA_WIDTH=<n>"
  */
 
 module tb_eth_axis_tx;
 
 // DUT configuration
-parameter DATA_WIDTH = 64;
+parameter DATA_WIDTH = 512;
 parameter KEEP_ENABLE = (DATA_WIDTH > 8);
 parameter KEEP_WIDTH = (DATA_WIDTH/8);
 
@@ -41,7 +45,7 @@ localparam [31:0] REMOTE_IP   = {8'd192, 8'd168, 8'd1, 8'd33};
 localparam NFRAMES       = 4;      // data frames
 localparam FRAME_LEN     = 1024;   // payload bytes per frame
 localparam WORDS_FRAME   = FRAME_LEN/4;
-parameter MIN_PAYLOAD    = 46;     // must match DUT MIN_PAYLOAD_BYTES (60-byte min frame); 0 = no padding
+parameter MIN_PAYLOAD    = 0;      // must match DUT minimum payload (60-byte min frame); 0 = no padding
 
 localparam [47:0] BCAST_MAC     = 48'hff_ff_ff_ff_ff_ff;
 localparam [15:0] ETHERTYPE_ARP = 16'h0806;
@@ -58,7 +62,6 @@ integer pass_count = 0;
 integer fail_count = 0;
 
 // DUT inputs
-reg  s_eth_hdr_valid = 1'b0;
 reg  [47:0] s_eth_dest_mac = 48'd0;
 reg  [47:0] s_eth_src_mac = 48'd0;
 reg  [15:0] s_eth_type = 16'd0;
@@ -69,7 +72,6 @@ reg  s_eth_payload_axis_tlast = 1'b0;
 reg  s_eth_payload_axis_tuser = 1'b0;
 
 // DUT outputs
-wire s_eth_hdr_ready;
 wire s_eth_payload_axis_tready;
 
 wire [DATA_WIDTH-1:0] m_axis_tdata;
@@ -192,15 +194,12 @@ task automatic send_frame(input [47:0] dst, input [47:0] src,
     integer i, j;
     integer n;
 begin
-    // ethernet header
-    @(negedge clk);
-    s_eth_hdr_valid <= 1'b1;
-    s_eth_dest_mac  <= dst;
-    s_eth_src_mac   <= src;
-    s_eth_type      <= eth_type;
-    while (s_eth_hdr_ready !== 1'b1) @(negedge clk);
-    @(negedge clk);
-    s_eth_hdr_valid <= 1'b0;
+    // Ethernet header descriptor: plain wires without valid/ready handshake,
+    // sampled by the DUT on the first payload beat, so just drive it here and
+    // keep it stable for the remainder of the frame
+    s_eth_dest_mac <= dst;
+    s_eth_src_mac  <= src;
+    s_eth_type     <= eth_type;
     // payload: pack KEEP_WIDTH bytes per beat (byte i -> lane i%KEEP_WIDTH)
     for (i = 0; i < payload.size(); i = i + KEEP_WIDTH) begin
         n = (payload.size() - i) > KEEP_WIDTH ? KEEP_WIDTH : (payload.size() - i);
@@ -394,7 +393,7 @@ initial begin
     bp_en = 1'b0;
 
     // -----------------------------------------------------------------
-    $display("[%0t] ===== TEST 3: short frame (20 B payload) padded to minimum =====", $time);
+    $display("[%0t] ===== TEST 3: short frame (20 B payload, no padding) =====", $time);
     build_data_payload(NFRAMES*WORDS_FRAME, 5, p);   // 5 int words, counter continues at 1024
     fork
         send_frame(REMOTE_MAC, LOCAL_MAC, ETHERTYPE_IP, p);
