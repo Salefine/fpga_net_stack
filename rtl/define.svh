@@ -9,7 +9,7 @@
  * ___________________________________________________________________________
  * |    Date       |  Version    |       Author     |       Description      |
  * |---------------|-------------|------------------|------------------------|
- * |               |   v1.0      |    zzhi          | udp tx                 |
+ * |               |   v1.0      |    zzhi          | interface define       |
  * |---------------|-------------|------------------|------------------------|
  * 
  * @copyright Copyright (c) 2026 zzhi
@@ -60,7 +60,8 @@ interface axis_if #(
         output tkeep,
         output tvalid,
         output tlast,
-        input  tready
+        input  tready,
+        output tuser
     );
 
     // Slave: Data receiver
@@ -69,9 +70,13 @@ interface axis_if #(
         input  tkeep,
         input  tvalid,
         input  tlast,
-        output tready
+        output tready,
+        input  tuser
     );
 
+    // rx_master / rx_slave: same signal set as master / slave, so a plain
+    // master or slave port may be passed to them.  Both include tready, which
+    // is what the receive path needs to propagate backpressure.
     modport rx_master(
         output tdata,
         output tkeep,

@@ -228,10 +228,10 @@ sfp_phy_inst (
     //---------------- Reference clock -------------------//
     .xcvr_gtrefclk00_in(sfp_mgt_refclk_0),
     //--------------------- Serial data-------------------//
-    .xcvr_txp   (gt_txp_out[2]),
-    .xcvr_txn   (gt_txn_out[2]),
-    .xcvr_rxp   (gt_rxp_in[2]),
-    .xcvr_rxn   (gt_rxn_in[2]),
+    .xcvr_txp   (gt_txp_out),
+    .xcvr_txn   (gt_txn_out),
+    .xcvr_rxp   (gt_rxp_in),
+    .xcvr_rxn   (gt_rxn_in),
     //------------------- PHY connections-----------------//
     .phy_1_tx_clk    (sfp0_tx_clk_int),
     .phy_1_tx_rst    (sfp0_tx_rst_int),

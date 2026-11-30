@@ -30,10 +30,22 @@ THE SOFTWARE.
 
 /*
  * Transceiver and PHY quad wrapper
+ *
+ * COUNT PHY ports are generated from one description; port 1 always exists,
+ * ports 2..4 are tied off when COUNT is smaller.  The gtwiz_versal IP channel
+ * connections cannot be generated with a for loop (port names such as
+ * INTF0_TX0_ch_txdata cannot be indexed), so the instance is selected with
+ * `generate if` on GT_CHANNELS: only the branch that matches the IP that was
+ * actually generated is elaborated, the other branches are skipped.
  */
 module eth_xcvr_phy_quad_wrapper #
 (
-    parameter COUNT = 1,
+    // number of PHY ports to build (1..4)
+    parameter COUNT = 4,
+    // number of channels the gtwiz_versal IP exposes:
+    //   1 -> one interface, one lane   (INTF0_TX0/RX0 only)
+    //   4 -> four interfaces, one lane (INTF0..INTF3, each TX0/RX0)
+    parameter GT_CHANNELS = COUNT,
     parameter DATA_WIDTH = 64,
     parameter CTRL_WIDTH = (DATA_WIDTH/8),
     parameter HDR_WIDTH = 2,
@@ -61,10 +73,10 @@ module eth_xcvr_phy_quad_wrapper #
     /*
      * Serial data
      */
-    output wire [COUNT-1:0]       xcvr_txp,
-    output wire [COUNT-1:0]       xcvr_txn,
-    input  wire [COUNT-1:0]       xcvr_rxp,
-    input  wire [COUNT-1:0]       xcvr_rxn,
+    output wire [3:0]       xcvr_txp,
+    output wire [3:0]       xcvr_txn,
+    input  wire [3:0]       xcvr_rxp,
+    input  wire [3:0]       xcvr_rxn,
 
     /*
      * PHY connections
@@ -142,344 +154,425 @@ module eth_xcvr_phy_quad_wrapper #
     input  wire                   phy_4_cfg_rx_prbs31_enable
 );
 
-                            
-wire gt_reset_tx_done;
-wire gt_reset_rx_done;
-wire phy_tx_clk;
-wire phy_rx_clk;
-wire phy_tx_rst;
-wire phy_rx_rst;
+initial begin
+    if (COUNT < 1 || COUNT > 4) begin
+        $error("Error: COUNT must be 1..4 (instance %m)");
+        $finish;
+    end
+    if (GT_CHANNELS != 1 && GT_CHANNELS != 2 && GT_CHANNELS != 4) begin
+        $error("Error: GT_CHANNELS must be 1, 2 or 4 (instance %m)");
+        $finish;
+    end
+    if (GT_CHANNELS < COUNT) begin
+        $error("Error: the GT IP exposes fewer channels than COUNT (instance %m)");
+        $finish;
+    end
+end
 
-wire phy_1_rx_reset_req;
-wire gt_reset_tx_datapath1 = 1'b0;
-wire gt_reset_rx_datapath1 = phy_1_rx_reset_req;
+//-----------------------------------------------------------------------------
+// per-channel signal arrays.  The module ports are kept flat (phy_1_..phy_4_)
+// so the instantiating design does not change; these arrays let the PHY
+// instances and the GT wiring be generated from one description.
+//-----------------------------------------------------------------------------
+wire [DATA_WIDTH-1:0] phy_xgmii_txd_i [0:3];
+wire [CTRL_WIDTH-1:0] phy_xgmii_txc_i [0:3];
+wire [DATA_WIDTH-1:0] phy_xgmii_rxd_i [0:3];
+wire [CTRL_WIDTH-1:0] phy_xgmii_rxc_i [0:3];
+wire                  phy_tx_clk_i    [0:3];
+wire                  phy_tx_rst_i    [0:3];
+wire                  phy_rx_clk_i    [0:3];
+wire                  phy_rx_rst_i    [0:3];
+wire                  phy_tx_bad_block_i     [0:3];
+wire [6:0]            phy_rx_error_count_i   [0:3];
+wire                  phy_rx_bad_block_i     [0:3];
+wire                  phy_rx_sequence_error_i[0:3];
+wire                  phy_rx_block_lock_i    [0:3];
+wire                  phy_rx_high_ber_i      [0:3];
+wire                  phy_rx_status_i        [0:3];
+wire                  phy_cfg_tx_prbs31_i    [0:3];
+wire                  phy_cfg_rx_prbs31_i    [0:3];
 
-wire phy_2_rx_reset_req;
-wire gt_reset_tx_datapath2 = 1'b0;
-wire gt_reset_rx_datapath2 = phy_2_rx_reset_req;
+wire [3:0]  gt_reset_tx_done;
+wire [3:0]  gt_reset_rx_done;
 
-wire phy_3_rx_reset_req;
-wire gt_reset_tx_datapath3 = 1'b0;
-wire gt_reset_rx_datapath3 = phy_3_rx_reset_req;
+wire [5:0]  gt_txheader      [0:3];
+wire [63:0] gt_txdata        [0:3];
+wire        gt_rxgearboxslip [0:3];
+wire [5:0]  gt_rxheader      [0:3];
+wire [1:0]  gt_rxheadervalid [0:3];
+wire [63:0] gt_rxdata        [0:3];
+wire [1:0]  gt_rxdatavalid   [0:3];
+wire        phy_rx_reset_req [0:3];
 
-wire phy_4_rx_reset_req;
-wire gt_reset_tx_datapath4 = 1'b0;
-wire gt_reset_rx_datapath4 = phy_4_rx_reset_req;
+//-----------------------------------------------------------------------------
+// flat port <-> per-channel array mapping
+//-----------------------------------------------------------------------------
+assign phy_xgmii_txd_i[0] = phy_1_xgmii_txd;
+assign phy_xgmii_txc_i[0] = phy_1_xgmii_txc;
+assign phy_cfg_tx_prbs31_i[0] = phy_1_cfg_tx_prbs31_enable;
+assign phy_cfg_rx_prbs31_i[0] = phy_1_cfg_rx_prbs31_enable;
+assign phy_1_xgmii_rxd        = phy_xgmii_rxd_i[0];
+assign phy_1_xgmii_rxc        = phy_xgmii_rxc_i[0];
+assign phy_1_tx_clk           = phy_tx_clk_i[0];
+assign phy_1_tx_rst           = phy_tx_rst_i[0];
+assign phy_1_rx_clk           = phy_rx_clk_i[0];
+assign phy_1_rx_rst           = phy_rx_rst_i[0];
+assign phy_1_tx_bad_block     = phy_tx_bad_block_i[0];
+assign phy_1_rx_error_count   = phy_rx_error_count_i[0];
+assign phy_1_rx_bad_block     = phy_rx_bad_block_i[0];
+assign phy_1_rx_sequence_error= phy_rx_sequence_error_i[0];
+assign phy_1_rx_block_lock    = phy_rx_block_lock_i[0];
+assign phy_1_rx_high_ber      = phy_rx_high_ber_i[0];
+assign phy_1_rx_status        = phy_rx_status_i[0];
 
-wire [5:0] gt_txheader1;
-wire [63:0] gt_txdata1;
-wire gt_rxgearboxslip1;
-wire [5:0] gt_rxheader1;
-wire [1:0] gt_rxheadervalid1;
-wire [63:0] gt_rxdata1;
-wire [1:0] gt_rxdatavalid1;
+assign phy_xgmii_txd_i[1] = (COUNT > 1) ? phy_2_xgmii_txd : {DATA_WIDTH{1'b0}};
+assign phy_xgmii_txc_i[1] = (COUNT > 1) ? phy_2_xgmii_txc : {CTRL_WIDTH{1'b0}};
+assign phy_cfg_tx_prbs31_i[1] = (COUNT > 1) ? phy_2_cfg_tx_prbs31_enable : 1'b0;
+assign phy_cfg_rx_prbs31_i[1] = (COUNT > 1) ? phy_2_cfg_rx_prbs31_enable : 1'b0;
+assign phy_2_xgmii_rxd        = (COUNT > 1) ? phy_xgmii_rxd_i[1] : {DATA_WIDTH{1'b0}};
+assign phy_2_xgmii_rxc        = (COUNT > 1) ? phy_xgmii_rxc_i[1] : {CTRL_WIDTH{1'b0}};
+assign phy_2_tx_clk           = (COUNT > 1) ? phy_tx_clk_i[1] : 1'b0;
+assign phy_2_tx_rst           = (COUNT > 1) ? phy_tx_rst_i[1] : 1'b0;
+assign phy_2_rx_clk           = (COUNT > 1) ? phy_rx_clk_i[1] : 1'b0;
+assign phy_2_rx_rst           = (COUNT > 1) ? phy_rx_rst_i[1] : 1'b0;
+assign phy_2_tx_bad_block     = (COUNT > 1) ? phy_tx_bad_block_i[1] : 1'b0;
+assign phy_2_rx_error_count   = (COUNT > 1) ? phy_rx_error_count_i[1] : 7'd0;
+assign phy_2_rx_bad_block     = (COUNT > 1) ? phy_rx_bad_block_i[1] : 1'b0;
+assign phy_2_rx_sequence_error= (COUNT > 1) ? phy_rx_sequence_error_i[1] : 1'b0;
+assign phy_2_rx_block_lock    = (COUNT > 1) ? phy_rx_block_lock_i[1] : 1'b0;
+assign phy_2_rx_high_ber      = (COUNT > 1) ? phy_rx_high_ber_i[1] : 1'b0;
+assign phy_2_rx_status        = (COUNT > 1) ? phy_rx_status_i[1] : 1'b0;
 
-wire [5:0] gt_txheader2;
-wire [63:0] gt_txdata2;
-wire gt_rxgearboxslip2;
-wire [5:0] gt_rxheader2;
-wire [1:0] gt_rxheadervalid2;
-wire [63:0] gt_rxdata2;
-wire [1:0] gt_rxdatavalid2;
+assign phy_xgmii_txd_i[2] = (COUNT > 2) ? phy_3_xgmii_txd : {DATA_WIDTH{1'b0}};
+assign phy_xgmii_txc_i[2] = (COUNT > 2) ? phy_3_xgmii_txc : {CTRL_WIDTH{1'b0}};
+assign phy_cfg_tx_prbs31_i[2] = (COUNT > 2) ? phy_3_cfg_tx_prbs31_enable : 1'b0;
+assign phy_cfg_rx_prbs31_i[2] = (COUNT > 2) ? phy_3_cfg_rx_prbs31_enable : 1'b0;
+assign phy_3_xgmii_rxd        = (COUNT > 2) ? phy_xgmii_rxd_i[2] : {DATA_WIDTH{1'b0}};
+assign phy_3_xgmii_rxc        = (COUNT > 2) ? phy_xgmii_rxc_i[2] : {CTRL_WIDTH{1'b0}};
+assign phy_3_tx_clk           = (COUNT > 2) ? phy_tx_clk_i[2] : 1'b0;
+assign phy_3_tx_rst           = (COUNT > 2) ? phy_tx_rst_i[2] : 1'b0;
+assign phy_3_rx_clk           = (COUNT > 2) ? phy_rx_clk_i[2] : 1'b0;
+assign phy_3_rx_rst           = (COUNT > 2) ? phy_rx_rst_i[2] : 1'b0;
+assign phy_3_tx_bad_block     = (COUNT > 2) ? phy_tx_bad_block_i[2] : 1'b0;
+assign phy_3_rx_error_count   = (COUNT > 2) ? phy_rx_error_count_i[2] : 7'd0;
+assign phy_3_rx_bad_block     = (COUNT > 2) ? phy_rx_bad_block_i[2] : 1'b0;
+assign phy_3_rx_sequence_error= (COUNT > 2) ? phy_rx_sequence_error_i[2] : 1'b0;
+assign phy_3_rx_block_lock    = (COUNT > 2) ? phy_rx_block_lock_i[2] : 1'b0;
+assign phy_3_rx_high_ber      = (COUNT > 2) ? phy_rx_high_ber_i[2] : 1'b0;
+assign phy_3_rx_status        = (COUNT > 2) ? phy_rx_status_i[2] : 1'b0;
 
-wire [5:0] gt_txheader3;
-wire [63:0] gt_txdata3;
-wire gt_rxgearboxslip3;
-wire [5:0] gt_rxheader3;
-wire [1:0] gt_rxheadervalid3;
-wire [63:0] gt_rxdata3;
-wire [1:0] gt_rxdatavalid3;
+assign phy_xgmii_txd_i[3] = (COUNT > 3) ? phy_4_xgmii_txd : {DATA_WIDTH{1'b0}};
+assign phy_xgmii_txc_i[3] = (COUNT > 3) ? phy_4_xgmii_txc : {CTRL_WIDTH{1'b0}};
+assign phy_cfg_tx_prbs31_i[3] = (COUNT > 3) ? phy_4_cfg_tx_prbs31_enable : 1'b0;
+assign phy_cfg_rx_prbs31_i[3] = (COUNT > 3) ? phy_4_cfg_rx_prbs31_enable : 1'b0;
+assign phy_4_xgmii_rxd        = (COUNT > 3) ? phy_xgmii_rxd_i[3] : {DATA_WIDTH{1'b0}};
+assign phy_4_xgmii_rxc        = (COUNT > 3) ? phy_xgmii_rxc_i[3] : {CTRL_WIDTH{1'b0}};
+assign phy_4_tx_clk           = (COUNT > 3) ? phy_tx_clk_i[3] : 1'b0;
+assign phy_4_tx_rst           = (COUNT > 3) ? phy_tx_rst_i[3] : 1'b0;
+assign phy_4_rx_clk           = (COUNT > 3) ? phy_rx_clk_i[3] : 1'b0;
+assign phy_4_rx_rst           = (COUNT > 3) ? phy_rx_rst_i[3] : 1'b0;
+assign phy_4_tx_bad_block     = (COUNT > 3) ? phy_tx_bad_block_i[3] : 1'b0;
+assign phy_4_rx_error_count   = (COUNT > 3) ? phy_rx_error_count_i[3] : 7'd0;
+assign phy_4_rx_bad_block     = (COUNT > 3) ? phy_rx_bad_block_i[3] : 1'b0;
+assign phy_4_rx_sequence_error= (COUNT > 3) ? phy_rx_sequence_error_i[3] : 1'b0;
+assign phy_4_rx_block_lock    = (COUNT > 3) ? phy_rx_block_lock_i[3] : 1'b0;
+assign phy_4_rx_high_ber      = (COUNT > 3) ? phy_rx_high_ber_i[3] : 1'b0;
+assign phy_4_rx_status        = (COUNT > 3) ? phy_rx_status_i[3] : 1'b0;
 
-wire [5:0] gt_txheader4;
-wire [63:0] gt_txdata4;
-wire gt_rxgearboxslip4;
-wire [5:0] gt_rxheader4;
-wire [1:0] gt_rxheadervalid4;
-wire [63:0] gt_rxdata4;
-wire [1:0] gt_rxdatavalid4;
+//-----------------------------------------------------------------------------
+// PHY instances and their reset synchronizers, one per channel
+//-----------------------------------------------------------------------------
+genvar i;
 
-assign phy_1_tx_clk = phy_tx_clk;
-assign phy_2_tx_clk = phy_tx_clk;
-assign phy_3_tx_clk = phy_tx_clk;
-assign phy_4_tx_clk = phy_tx_clk;
+generate
+for (i = 0; i < COUNT; i = i + 1) begin : g_phy
 
-assign phy_1_rx_clk = phy_rx_clk;
-assign phy_2_rx_clk = phy_rx_clk;
-assign phy_3_rx_clk = phy_rx_clk;
-assign phy_4_rx_clk = phy_rx_clk;
+    sync_reset #(
+        .N(4)
+    )
+    tx_reset_sync_inst (
+        .clk(phy_tx_clk_i[i]),
+        .rst(!gt_reset_tx_done[i]),
+        .out(phy_tx_rst_i[i])
+    );
 
-assign phy_1_tx_rst = phy_tx_rst;
-assign phy_2_tx_rst = phy_tx_rst;
-assign phy_3_tx_rst = phy_tx_rst;
-assign phy_4_tx_rst = phy_tx_rst;
+    sync_reset #(
+        .N(4)
+    )
+    rx_reset_sync_inst (
+        .clk(phy_rx_clk_i[i]),
+        .rst(!gt_reset_rx_done[i]),
+        .out(phy_rx_rst_i[i])
+    );
 
-assign phy_1_rx_rst = phy_rx_rst;
-assign phy_2_rx_rst = phy_rx_rst;
-assign phy_3_rx_rst = phy_rx_rst;
-assign phy_4_rx_rst = phy_rx_rst;
+    eth_phy_10g #(
+        .DATA_WIDTH(DATA_WIDTH),
+        .CTRL_WIDTH(CTRL_WIDTH),
+        .HDR_WIDTH(HDR_WIDTH),
+        .BIT_REVERSE(1),
+        .SCRAMBLER_DISABLE(0),
+        .PRBS31_ENABLE(PRBS31_ENABLE),
+        .TX_SERDES_PIPELINE(TX_SERDES_PIPELINE),
+        .RX_SERDES_PIPELINE(RX_SERDES_PIPELINE),
+        .BITSLIP_HIGH_CYCLES(BITSLIP_HIGH_CYCLES),
+        .BITSLIP_LOW_CYCLES(BITSLIP_LOW_CYCLES),
+        .COUNT_125US(COUNT_125US)
+    )
+    phy_inst (
+        // xgmii
+        .tx_clk(phy_tx_clk_i[i]),
+        .tx_rst(phy_tx_rst_i[i]),
+        .rx_clk(phy_rx_clk_i[i]),
+        .rx_rst(phy_rx_rst_i[i]),
+        .xgmii_txd(phy_xgmii_txd_i[i]),
+        .xgmii_txc(phy_xgmii_txc_i[i]),
+        .xgmii_rxd(phy_xgmii_rxd_i[i]),
+        .xgmii_rxc(phy_xgmii_rxc_i[i]),
 
-sync_reset #(
-    .N(4)
-)
-tx_reset_sync_inst (
-    .clk(phy_tx_clk),
-    .rst(!gt_reset_tx_done),
-    .out(phy_tx_rst)
-);
+        // gt
+        .serdes_tx_data(gt_txdata[i]),
+        .serdes_tx_hdr(gt_txheader[i]),
+        .serdes_rx_data(gt_rxdata[i]),
+        .serdes_rx_hdr(gt_rxheader[i]),
+        .serdes_rx_bitslip(gt_rxgearboxslip[i]),
+        .serdes_rx_reset_req(phy_rx_reset_req[i]),
+        .tx_bad_block(phy_tx_bad_block_i[i]),
+        .rx_error_count(phy_rx_error_count_i[i]),
+        .rx_bad_block(phy_rx_bad_block_i[i]),
+        .rx_sequence_error(phy_rx_sequence_error_i[i]),
+        .rx_block_lock(phy_rx_block_lock_i[i]),
+        .rx_high_ber(phy_rx_high_ber_i[i]),
+        .rx_status(phy_rx_status_i[i]),
+        .cfg_tx_prbs31_enable(phy_cfg_tx_prbs31_i[i]),
+        .cfg_rx_prbs31_enable(phy_cfg_rx_prbs31_i[i])
+    );
 
-sync_reset #(
-    .N(4)
-)
-rx_reset_sync_inst (
-    .clk(phy_rx_clk),
-    .rst(!gt_reset_rx_done),
-    .out(phy_rx_rst)
-);
+end
+endgenerate
 
-eth_phy_10g #(
-    .DATA_WIDTH(DATA_WIDTH),
-    .CTRL_WIDTH(CTRL_WIDTH),
-    .HDR_WIDTH(HDR_WIDTH),
-    .BIT_REVERSE(1),
-    .SCRAMBLER_DISABLE(0),
-    .PRBS31_ENABLE(PRBS31_ENABLE),
-    .TX_SERDES_PIPELINE(TX_SERDES_PIPELINE),
-    .RX_SERDES_PIPELINE(RX_SERDES_PIPELINE),
-    .BITSLIP_HIGH_CYCLES(BITSLIP_HIGH_CYCLES),
-    .BITSLIP_LOW_CYCLES(BITSLIP_LOW_CYCLES),
-    .COUNT_125US(COUNT_125US)
-)
-phy1_inst (
-    //------------------------------- xgmii if ----------------------------//
-    .tx_clk(phy_1_tx_clk),
-    .tx_rst(phy_1_tx_rst),
-    .rx_clk(phy_1_rx_clk),
-    .rx_rst(phy_1_rx_rst),
-    .xgmii_txd(phy_1_xgmii_txd),
-    .xgmii_txc(phy_1_xgmii_txc),
-    .xgmii_rxd(phy_1_xgmii_rxd),
-    .xgmii_rxc(phy_1_xgmii_rxc),
+// channels that are not built keep the GT interface quiet
+generate
+for (i = COUNT; i < 4; i = i + 1) begin : g_phy_unused
+    assign gt_txdata[i]        = 64'd0;
+    assign gt_txheader[i]      = 6'd0;
+    assign gt_rxgearboxslip[i] = 1'b0;
+    assign gt_rxdata[i]        = 64'd0;
+    assign gt_rxheader[i]      = 6'd0;
+    assign gt_rxdatavalid[i]   = 2'd0;
+    assign gt_rxheadervalid[i] = 2'd0;
+end
+endgenerate
 
-    //-------------------------------- gt if ------------------------------//
-    .serdes_tx_data(gt_txdata1),
-    .serdes_tx_hdr(gt_txheader1),
-    .serdes_rx_data(gt_rxdata1),
-    .serdes_rx_hdr(gt_rxheader1),
-    .serdes_rx_bitslip(gt_rxgearboxslip1),
-    .serdes_rx_reset_req(phy_1_rx_reset_req),
-    .tx_bad_block(phy_1_tx_bad_block),
-    .rx_error_count(phy_1_rx_error_count),
-    .rx_bad_block(phy_1_rx_bad_block),
-    .rx_sequence_error(phy_1_rx_sequence_error),
-    .rx_block_lock(phy_1_rx_block_lock),
-    .rx_high_ber(phy_1_rx_high_ber),
-    .rx_status(phy_1_rx_status),
-    .cfg_tx_prbs31_enable(phy_1_cfg_tx_prbs31_enable),
-    .cfg_rx_prbs31_enable(phy_1_cfg_rx_prbs31_enable)
-);
+//-----------------------------------------------------------------------------
+// gtwiz_versal channel connections.  A port name such as INTF0_TX0_ch_txdata
+// cannot be produced by a for loop, so the whole instance is selected by
+// generate-if on GT_CHANNELS.  Only the selected branch is elaborated, so the
+// wrapper compiles against whichever IP variant was generated.
+//-----------------------------------------------------------------------------
+generate
+if (GT_CHANNELS == 1) begin : g_gt_1ch
 
-//eth_phy_10g #(
-//    .DATA_WIDTH(DATA_WIDTH),
-//    .CTRL_WIDTH(CTRL_WIDTH),
-//    .HDR_WIDTH(HDR_WIDTH),
-//    .BIT_REVERSE(1),
-//    .SCRAMBLER_DISABLE(0),
-//    .PRBS31_ENABLE(PRBS31_ENABLE),
-//    .TX_SERDES_PIPELINE(TX_SERDES_PIPELINE),
-//    .RX_SERDES_PIPELINE(RX_SERDES_PIPELINE),
-//    .BITSLIP_HIGH_CYCLES(BITSLIP_HIGH_CYCLES),
-//    .BITSLIP_LOW_CYCLES(BITSLIP_LOW_CYCLES),
-//    .COUNT_125US(COUNT_125US)
-//)
-//phy2_inst (
-//    //------------------------------- xgmii if ----------------------------//
-//    .tx_clk(phy_2_tx_clk),
-//    .tx_rst(phy_2_tx_rst),
-//    .rx_clk(phy_2_rx_clk),
-//    .rx_rst(phy_2_rx_rst),
-//    .xgmii_txd(phy_2_xgmii_txd),
-//    .xgmii_txc(phy_2_xgmii_txc),
-//    .xgmii_rxd(phy_2_xgmii_rxd),
-//    .xgmii_rxc(phy_2_xgmii_rxc),
+    eth_xcvr_gt_full eth_xcvr_gt_full_inst (
+        // common
+        .gtpowergood(xcvr_gtpowergood_out),
+        .gtwiz_freerun_clk(xcvr_ctrl_clk),
+        .INTF0_rst_all_in(xcvr_ctrl_rst),
+        .INTF0_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_tx_datapath_in(1'b0),
+        .INTF0_rst_tx_done_out(gt_reset_tx_done[0]),
+        .INTF0_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_rx_datapath_in(phy_rx_reset_req[0]),
+        .INTF0_rst_rx_done_out(gt_reset_rx_done[0]),
 
-//    //-------------------------------- gt if ------------------------------//
-//    .serdes_tx_data(gt_txdata2),
-//    .serdes_tx_hdr(gt_txheader2),
-//    .serdes_rx_data(gt_rxdata2),
-//    .serdes_rx_hdr(gt_rxheader2),
-//    .serdes_rx_bitslip(gt_rxgearboxslip2),
-//    .serdes_rx_reset_req(phy_2_rx_reset_req),
-//    .tx_bad_block(phy_2_tx_bad_block),
-//    .rx_error_count(phy_2_rx_error_count),
-//    .rx_bad_block(phy_2_rx_bad_block),
-//    .rx_sequence_error(phy_2_rx_sequence_error),
-//    .rx_block_lock(phy_2_rx_block_lock),
-//    .rx_high_ber(phy_2_rx_high_ber),
-//    .rx_status(phy_2_rx_status),
-//    .cfg_tx_prbs31_enable(phy_2_cfg_tx_prbs31_enable),
-//    .cfg_rx_prbs31_enable(phy_2_cfg_rx_prbs31_enable)
-//);
+        // PLL / serial data
+        .QUAD0_GTREFCLK0(xcvr_gtrefclk00_in),
+        .INTF0_RX_usrclk(phy_rx_clk_i[0]),
+        .INTF0_TX_usrclk(phy_tx_clk_i[0]),
+        .QUAD0_rxp(xcvr_rxp),
+        .QUAD0_rxn(xcvr_rxn),
+        .QUAD0_txp(xcvr_txp),
+        .QUAD0_txn(xcvr_txn),
 
-//eth_phy_10g #(
-//    .DATA_WIDTH(DATA_WIDTH),
-//    .CTRL_WIDTH(CTRL_WIDTH),
-//    .HDR_WIDTH(HDR_WIDTH),
-//    .BIT_REVERSE(1),
-//    .SCRAMBLER_DISABLE(0),
-//    .PRBS31_ENABLE(PRBS31_ENABLE),
-//    .TX_SERDES_PIPELINE(TX_SERDES_PIPELINE),
-//    .RX_SERDES_PIPELINE(RX_SERDES_PIPELINE),
-//    .BITSLIP_HIGH_CYCLES(BITSLIP_HIGH_CYCLES),
-//    .BITSLIP_LOW_CYCLES(BITSLIP_LOW_CYCLES),
-//    .COUNT_125US(COUNT_125US)
-//)
-//phy3_inst (
-//    //------------------------------- xgmii if ----------------------------//
-//    .tx_clk(phy_3_tx_clk),
-//    .tx_rst(phy_3_tx_rst),
-//    .rx_clk(phy_3_rx_clk),
-//    .rx_rst(phy_3_rx_rst),
-//    .xgmii_txd(phy_3_xgmii_txd),
-//    .xgmii_txc(phy_3_xgmii_txc),
-//    .xgmii_rxd(phy_3_xgmii_rxd),
-//    .xgmii_rxc(phy_3_xgmii_rxc),
+        // channel 0
+        .INTF0_TX0_ch_txdata(gt_txdata[0]),
+        .INTF0_TX0_ch_txrate(8'h00),
+        .INTF0_TX0_ch_txheader(gt_txheader[0]),
+        .INTF0_TX0_ch_txsequence(7'h00),
+        .INTF0_RX0_ch_rxrate(8'h00),
+        .INTF0_RX0_ch_rxdata(gt_rxdata[0]),
+        .INTF0_RX0_ch_rxdatavalid(gt_rxdatavalid[0]),
+        .INTF0_RX0_ch_rxheader(gt_rxheader[0]),
+        .INTF0_RX0_ch_rxgearboxslip(gt_rxgearboxslip[0]),
+        .INTF0_RX0_ch_rxheadervalid(gt_rxheadervalid[0]),
+        .INTF0_RX0_ch_rxstartofseq()
+    );
 
-//    //-------------------------------- gt if ------------------------------//
-//    .serdes_tx_data(gt_txdata3),
-//    .serdes_tx_hdr(gt_txheader3),
-//    .serdes_rx_data(gt_rxdata3),
-//    .serdes_rx_hdr(gt_rxheader3),
-//    .serdes_rx_bitslip(gt_rxgearboxslip3),
-//    .serdes_rx_reset_req(phy_3_rx_reset_req),
-//    .tx_bad_block(phy_3_tx_bad_block),
-//    .rx_error_count(phy_3_rx_error_count),
-//    .rx_bad_block(phy_3_rx_bad_block),
-//    .rx_sequence_error(phy_3_rx_sequence_error),
-//    .rx_block_lock(phy_3_rx_block_lock),
-//    .rx_high_ber(phy_3_rx_high_ber),
-//    .rx_status(phy_3_rx_status),
-//    .cfg_tx_prbs31_enable(phy_3_cfg_tx_prbs31_enable),
-//    .cfg_rx_prbs31_enable(phy_3_cfg_rx_prbs31_enable)
-//);
+end
+else if (GT_CHANNELS == 2) begin : g_gt_2ch
 
-//eth_phy_10g #(
-//    .DATA_WIDTH(DATA_WIDTH),
-//    .CTRL_WIDTH(CTRL_WIDTH),
-//    .HDR_WIDTH(HDR_WIDTH),
-//    .BIT_REVERSE(1),
-//    .SCRAMBLER_DISABLE(0),
-//    .PRBS31_ENABLE(PRBS31_ENABLE),
-//    .TX_SERDES_PIPELINE(TX_SERDES_PIPELINE),
-//    .RX_SERDES_PIPELINE(RX_SERDES_PIPELINE),
-//    .BITSLIP_HIGH_CYCLES(BITSLIP_HIGH_CYCLES),
-//    .BITSLIP_LOW_CYCLES(BITSLIP_LOW_CYCLES),
-//    .COUNT_125US(COUNT_125US)
-//)
-//phy4_inst (
-//    //-------------------------------- gt if ------------------------------//
-//    .tx_clk(phy_4_tx_clk),
-//    .tx_rst(phy_4_tx_rst),
-//    .rx_clk(phy_4_rx_clk),
-//    .rx_rst(phy_4_rx_rst),
-//    .xgmii_txd(phy_4_xgmii_txd),
-//    .xgmii_txc(phy_4_xgmii_txc),
-//    .xgmii_rxd(phy_4_xgmii_rxd),
-//    .xgmii_rxc(phy_4_xgmii_rxc),
+    eth_xcvr_gt_full eth_xcvr_gt_full_inst (
+        // common
+        .gtpowergood(xcvr_gtpowergood_out),
+        .gtwiz_freerun_clk(xcvr_ctrl_clk),
+        .INTF0_rst_all_in(xcvr_ctrl_rst),
+        .INTF1_rst_all_in(xcvr_ctrl_rst),
+        .INTF0_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_tx_datapath_in(1'b0),
+        .INTF0_rst_tx_done_out(gt_reset_tx_done[0]),
+        .INTF0_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_rx_datapath_in(phy_rx_reset_req[0]),
+        .INTF0_rst_rx_done_out(gt_reset_rx_done[0]),
+        .INTF1_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF1_rst_tx_datapath_in(1'b0),
+        .INTF1_rst_tx_done_out(gt_reset_tx_done[1]),
+        .INTF1_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF1_rst_rx_datapath_in(phy_rx_reset_req[1]),
+        .INTF1_rst_rx_done_out(gt_reset_rx_done[1]),
 
-//    //-------------------------------- gt if ------------------------------//
-//    .serdes_tx_data(gt_txdata4),
-//    .serdes_tx_hdr (gt_txheader4),
-//    .serdes_rx_data(gt_rxdata4),
-//    .serdes_rx_hdr (gt_rxheader4),
-//    .serdes_rx_bitslip(gt_rxgearboxslip4),
-//    .serdes_rx_reset_req(phy_4_rx_reset_req),
-//    .tx_bad_block(phy_4_tx_bad_block),
-//    .rx_error_count(phy_4_rx_error_count),
-//    .rx_bad_block(phy_4_rx_bad_block),
-//    .rx_sequence_error(phy_4_rx_sequence_error),
-//    .rx_block_lock(phy_4_rx_block_lock),
-//    .rx_high_ber(phy_4_rx_high_ber),
-//    .rx_status(phy_4_rx_status),
-//    .cfg_tx_prbs31_enable(phy_4_cfg_tx_prbs31_enable),
-//    .cfg_rx_prbs31_enable(phy_4_cfg_rx_prbs31_enable)
-//);
+        // PLL / serial data
+        .QUAD0_GTREFCLK0(xcvr_gtrefclk00_in),
+        .INTF0_RX_usrclk(phy_rx_clk_i[0]),
+        .INTF0_TX_usrclk(phy_tx_clk_i[0]),
+        .INTF1_RX_usrclk(phy_rx_clk_i[1]),
+        .INTF1_TX_usrclk(phy_tx_clk_i[1]),
+        .QUAD0_rxp(xcvr_rxp),
+        .QUAD0_rxn(xcvr_rxn),
+        .QUAD0_txp(xcvr_txp),
+        .QUAD0_txn(xcvr_txn),
 
+        // channel 0
+        .INTF0_TX0_ch_txdata(gt_txdata[0]),
+        .INTF0_TX0_ch_txrate(8'h00),
+        .INTF0_TX0_ch_txheader(gt_txheader[0]),
+        .INTF0_TX0_ch_txsequence(7'h00),
+        .INTF0_RX0_ch_rxrate(8'h00),
+        .INTF0_RX0_ch_rxdata(gt_rxdata[0]),
+        .INTF0_RX0_ch_rxdatavalid(gt_rxdatavalid[0]),
+        .INTF0_RX0_ch_rxheader(gt_rxheader[0]),
+        .INTF0_RX0_ch_rxgearboxslip(gt_rxgearboxslip[0]),
+        .INTF0_RX0_ch_rxheadervalid(gt_rxheadervalid[0]),
+        .INTF0_RX0_ch_rxstartofseq(),
 
-eth_xcvr_gt_full eth_xcvr_gt_full_inst (
-    // Common 
-    .gtpowergood(xcvr_gtpowergood_out),                                             
-    .gtwiz_freerun_clk(xcvr_ctrl_clk),  
-    .INTF0_rst_all_in(xcvr_ctrl_rst),      
-    .INTF0_rst_tx_pll_and_datapath_in(1'b0),  
-    .INTF0_rst_tx_datapath_in(1'b0),                  
-    .INTF0_rst_tx_done_out(gt_reset_tx_done),                         
-    .INTF0_rst_rx_pll_and_datapath_in(1'b0),   
-    .INTF0_rst_rx_datapath_in(1'b0),                  
-    .INTF0_rst_rx_done_out(gt_reset_rx_done),  
+        // channel 1
+        .INTF1_TX0_ch_txdata(gt_txdata[1]),
+        .INTF1_TX0_ch_txrate(8'h00),
+        .INTF1_TX0_ch_txheader(gt_txheader[1]),
+        .INTF1_TX0_ch_txsequence(7'h00),
+        .INTF1_RX0_ch_rxrate(8'h00),
+        .INTF1_RX0_ch_rxdata(gt_rxdata[1]),
+        .INTF1_RX0_ch_rxdatavalid(gt_rxdatavalid[1]),
+        .INTF1_RX0_ch_rxheader(gt_rxheader[1]),
+        .INTF1_RX0_ch_rxgearboxslip(gt_rxgearboxslip[1]),
+        .INTF1_RX0_ch_rxheadervalid(gt_rxheadervalid[1]),
+        .INTF1_RX0_ch_rxstartofseq()
+    );
 
-    // PLL
-    .QUAD0_GTREFCLK0(xcvr_gtrefclk00_in),    
-    .INTF0_RX_usrclk(phy_rx_clk),                                     
-    .INTF0_TX_usrclk(phy_tx_clk),
+end
+else begin : g_gt_4ch
 
-    // Serial data
-    .QUAD0_rxp(xcvr_rxp),                                                 
-    .QUAD0_rxn(xcvr_rxn),                                                 
-    .QUAD0_txp(xcvr_txp),                                                 
-    .QUAD0_txn(xcvr_txn),         
+    eth_xcvr_gt_full eth_xcvr_gt_full_inst (
+        // common
+        .gtpowergood(xcvr_gtpowergood_out),
+        .gtwiz_freerun_clk(xcvr_ctrl_clk),
+        .INTF0_rst_all_in(xcvr_ctrl_rst),
+        .INTF1_rst_all_in(xcvr_ctrl_rst),
+        .INTF2_rst_all_in(xcvr_ctrl_rst),
+        .INTF3_rst_all_in(xcvr_ctrl_rst),
+        .INTF0_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_tx_datapath_in(1'b0),
+        .INTF0_rst_tx_done_out(gt_reset_tx_done[0]),
+        .INTF0_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF0_rst_rx_datapath_in(phy_rx_reset_req[0]),
+        .INTF0_rst_rx_done_out(gt_reset_rx_done[0]),
+        .INTF1_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF1_rst_tx_datapath_in(1'b0),
+        .INTF1_rst_tx_done_out(gt_reset_tx_done[1]),
+        .INTF1_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF1_rst_rx_datapath_in(phy_rx_reset_req[1]),
+        .INTF1_rst_rx_done_out(gt_reset_rx_done[1]),
+        .INTF2_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF2_rst_tx_datapath_in(1'b0),
+        .INTF2_rst_tx_done_out(gt_reset_tx_done[2]),
+        .INTF2_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF2_rst_rx_datapath_in(phy_rx_reset_req[2]),
+        .INTF2_rst_rx_done_out(gt_reset_rx_done[2]),
+        .INTF3_rst_tx_pll_and_datapath_in(1'b0),
+        .INTF3_rst_tx_datapath_in(1'b0),
+        .INTF3_rst_tx_done_out(gt_reset_tx_done[3]),
+        .INTF3_rst_rx_pll_and_datapath_in(1'b0),
+        .INTF3_rst_rx_datapath_in(phy_rx_reset_req[3]),
+        .INTF3_rst_rx_done_out(gt_reset_rx_done[3]),
 
-    // phy0                                  
-    .INTF0_TX0_ch_txdata(gt_txdata1),                            
-    .INTF0_TX0_ch_txrate('h0),                             
-    .INTF0_TX0_ch_txheader(gt_txheader1),                        
-    .INTF0_TX0_ch_txsequence('h0),      
-    .INTF0_RX0_ch_rxrate('h0),                            
-    .INTF0_RX0_ch_rxdata(gt_rxdata1),                            
-    .INTF0_RX0_ch_rxdatavalid(gt_rxdatavalid1),                  
-    .INTF0_RX0_ch_rxheader(gt_rxheader1),                        
-    .INTF0_RX0_ch_rxgearboxslip(gt_rxgearboxslip1),              
-    .INTF0_RX0_ch_rxheadervalid(gt_rxheadervalid1),              
-    .INTF0_RX0_ch_rxstartofseq()      
+        // PLL / serial data
+        .QUAD0_GTREFCLK0(xcvr_gtrefclk00_in),
+        .INTF0_RX_usrclk(phy_rx_clk_i[0]),
+        .INTF0_TX_usrclk(phy_tx_clk_i[0]),
+        .INTF1_RX_usrclk(phy_rx_clk_i[1]),
+        .INTF1_TX_usrclk(phy_tx_clk_i[1]),
+        .INTF2_RX_usrclk(phy_rx_clk_i[2]),
+        .INTF2_TX_usrclk(phy_tx_clk_i[2]),
+        .INTF3_RX_usrclk(phy_rx_clk_i[3]),
+        .INTF3_TX_usrclk(phy_tx_clk_i[3]),
+        .QUAD0_rxp(xcvr_rxp),
+        .QUAD0_rxn(xcvr_rxn),
+        .QUAD0_txp(xcvr_txp),
+        .QUAD0_txn(xcvr_txn),
 
-    // phy1
-//    .INTF0_TX1_ch_txdata(gt_txdata2),                            
-//    .INTF0_TX1_ch_txrate('h0),                             
-//    .INTF0_TX1_ch_txheader(gt_txheader2),                        
-//    .INTF0_TX1_ch_txsequence('h0),   
-//    .INTF0_RX1_ch_rxrate('h0),                             
-//    .INTF0_RX1_ch_rxdata(gt_rxdata2),                            
-//    .INTF0_RX1_ch_rxdatavalid(gt_rxdatavalid2),                  
-//    .INTF0_RX1_ch_rxheader(gt_rxheader2),                        
-//    .INTF0_RX1_ch_rxgearboxslip(gt_rxgearboxslip2),              
-//    .INTF0_RX1_ch_rxheadervalid(gt_rxheadervalid2),              
-//    .INTF0_RX1_ch_rxstartofseq(),    
+        // channel 0
+        .INTF0_TX0_ch_txdata(gt_txdata[0]),
+        .INTF0_TX0_ch_txrate(8'h00),
+        .INTF0_TX0_ch_txheader(gt_txheader[0]),
+        .INTF0_TX0_ch_txsequence(7'h00),
+        .INTF0_RX0_ch_rxrate(8'h00),
+        .INTF0_RX0_ch_rxdata(gt_rxdata[0]),
+        .INTF0_RX0_ch_rxdatavalid(gt_rxdatavalid[0]),
+        .INTF0_RX0_ch_rxheader(gt_rxheader[0]),
+        .INTF0_RX0_ch_rxgearboxslip(gt_rxgearboxslip[0]),
+        .INTF0_RX0_ch_rxheadervalid(gt_rxheadervalid[0]),
+        .INTF0_RX0_ch_rxstartofseq(),
 
-    // phy2
-//    .INTF0_TX2_ch_txdata(gt_txdata3),                            
-//    .INTF0_TX2_ch_txrate('h0),                             
-//    .INTF0_TX2_ch_txheader(gt_txheader3),                        
-//    .INTF0_TX2_ch_txsequence('h0),    
-//    .INTF0_RX2_ch_rxrate('h0),                             
-//    .INTF0_RX2_ch_rxdata(gt_rxdata3),                            
-//    .INTF0_RX2_ch_rxdatavalid(gt_rxdatavalid3),                  
-//    .INTF0_RX2_ch_rxheader(gt_rxheader3),                        
-//    .INTF0_RX2_ch_rxgearboxslip(gt_rxgearboxslip3),              
-//    .INTF0_RX2_ch_rxheadervalid(gt_rxheadervalid3),              
-//    .INTF0_RX2_ch_rxstartofseq(),    
+        // channel 1
+        .INTF1_TX0_ch_txdata(gt_txdata[1]),
+        .INTF1_TX0_ch_txrate(8'h00),
+        .INTF1_TX0_ch_txheader(gt_txheader[1]),
+        .INTF1_TX0_ch_txsequence(7'h00),
+        .INTF1_RX0_ch_rxrate(8'h00),
+        .INTF1_RX0_ch_rxdata(gt_rxdata[1]),
+        .INTF1_RX0_ch_rxdatavalid(gt_rxdatavalid[1]),
+        .INTF1_RX0_ch_rxheader(gt_rxheader[1]),
+        .INTF1_RX0_ch_rxgearboxslip(gt_rxgearboxslip[1]),
+        .INTF1_RX0_ch_rxheadervalid(gt_rxheadervalid[1]),
+        .INTF1_RX0_ch_rxstartofseq(),
 
-    // phy3
-//    .INTF0_TX3_ch_txdata(gt_txdata4),                            
-//    .INTF0_TX3_ch_txrate('h0),                             
-//    .INTF0_TX3_ch_txheader(gt_txheader4),                        
-//    .INTF0_TX3_ch_txsequence('h0),       
-//    .INTF0_RX3_ch_rxrate('h0),                             
-//    .INTF0_RX3_ch_rxdata(gt_rxdata4),                            
-//    .INTF0_RX3_ch_rxdatavalid(gt_rxdatavalid4),                  
-//    .INTF0_RX3_ch_rxheader(gt_rxheader4),                        
-//    .INTF0_RX3_ch_rxgearboxslip(gt_rxgearboxslip4),              
-//    .INTF0_RX3_ch_rxheadervalid(gt_rxheadervalid4),              
-//    .INTF0_RX3_ch_rxstartofseq()                              
-);
+        // channel 2
+        .INTF2_TX0_ch_txdata(gt_txdata[2]),
+        .INTF2_TX0_ch_txrate(8'h00),
+        .INTF2_TX0_ch_txheader(gt_txheader[2]),
+        .INTF2_TX0_ch_txsequence(7'h00),
+        .INTF2_RX0_ch_rxrate(8'h00),
+        .INTF2_RX0_ch_rxdata(gt_rxdata[2]),
+        .INTF2_RX0_ch_rxdatavalid(gt_rxdatavalid[2]),
+        .INTF2_RX0_ch_rxheader(gt_rxheader[2]),
+        .INTF2_RX0_ch_rxgearboxslip(gt_rxgearboxslip[2]),
+        .INTF2_RX0_ch_rxheadervalid(gt_rxheadervalid[2]),
+        .INTF2_RX0_ch_rxstartofseq(),
+
+        // channel 3
+        .INTF3_TX0_ch_txdata(gt_txdata[3]),
+        .INTF3_TX0_ch_txrate(8'h00),
+        .INTF3_TX0_ch_txheader(gt_txheader[3]),
+        .INTF3_TX0_ch_txsequence(7'h00),
+        .INTF3_RX0_ch_rxrate(8'h00),
+        .INTF3_RX0_ch_rxdata(gt_rxdata[3]),
+        .INTF3_RX0_ch_rxdatavalid(gt_rxdatavalid[3]),
+        .INTF3_RX0_ch_rxheader(gt_rxheader[3]),
+        .INTF3_RX0_ch_rxgearboxslip(gt_rxgearboxslip[3]),
+        .INTF3_RX0_ch_rxheadervalid(gt_rxheadervalid[3]),
+        .INTF3_RX0_ch_rxstartofseq()
+    );
+
+end
+endgenerate
 
 endmodule
 
