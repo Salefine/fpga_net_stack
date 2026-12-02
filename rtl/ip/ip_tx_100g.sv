@@ -23,18 +23,29 @@
 `include "define.svh"
 
 module ip_tx_100g(
-    input  logic [7:0]    ip_send_type,
-    input  logic [31:0]   src_ip_addr ,
-    input  logic [31:0]   dst_ip_addr ,
+    input  wire  [7:0]    ip_send_type,
+    input  wire  [31:0]   src_ip_addr ,
+    input  wire  [31:0]   dst_ip_addr ,
 
-    input  logic clk,
-    input  logic rst,  
+    input  wire  clk,
+    input  wire  rst,  
 	
     /* ip tx axis interface */			
-    axis_if.slave udp_tx_axis,
+    /* transport payload from the tx arbiter (standard axi4-stream) */
+    input  wire  [511:0] udp_tx_axis_tdata,
+    input  wire  [63:0] udp_tx_axis_tkeep,
+    input  wire        udp_tx_axis_tvalid,
+    input  wire        udp_tx_axis_tlast,
+    input  wire        udp_tx_axis_tuser,
+    output wire        udp_tx_axis_tready,
 
-    /* tx axis interface to frame */			
-    axis_if.master ip_tx_axis
+    /* complete ip packets to the ethernet tx arbiter (standard axi4-stream) */
+    output wire  [511:0] ip_tx_axis_tdata,
+    output wire  [63:0] ip_tx_axis_tkeep,
+    output wire        ip_tx_axis_tvalid,
+    output wire        ip_tx_axis_tlast,
+    output wire        ip_tx_axis_tuser,
+    input  wire        ip_tx_axis_tready
 );
 
 
@@ -53,14 +64,14 @@ always_ff @(posedge clk) begin
         ip_payload_length_temp_reg <= 16'd0;
         ip_frame_type_reg          <= 8'd0;
     end
-    else if (udp_tx_axis.tvalid && udp_tx_axis.tready) begin
-        if (udp_tx_axis.tlast) begin
-            ip_payload_length_reg <= ip_payload_length_temp_reg + count_valid_bytes(udp_tx_axis.tkeep);
+    else if (udp_tx_axis_tvalid && udp_tx_axis_tready) begin
+        if (udp_tx_axis_tlast) begin
+            ip_payload_length_reg <= ip_payload_length_temp_reg + count_valid_bytes(udp_tx_axis_tkeep);
             ip_payload_length_temp_reg <= 16'd0;
             ip_frame_type_reg <= ip_send_type;
         end
         else begin
-            ip_payload_length_temp_reg <= ip_payload_length_temp_reg + count_valid_bytes(udp_tx_axis.tkeep);
+            ip_payload_length_temp_reg <= ip_payload_length_temp_reg + count_valid_bytes(udp_tx_axis_tkeep);
         end
     end
 end
@@ -89,7 +100,7 @@ localparam      WAKEUP_TIME         = (FIFO_MEMORY_TYPE == "auto") ? 0 : 2;
 localparam      WRITE_DATA_WIDTH    = WIDTH;  
 localparam      WR_DATA_COUNT_WIDTH = DEPTH + 1;
 
-wire  [WIDTH-1:0] ip_payload_init = {udp_tx_axis.tlast,udp_tx_axis.tvalid,udp_tx_axis.tkeep,udp_tx_axis.tdata};
+wire  [WIDTH-1:0] ip_payload_init = {udp_tx_axis_tlast,udp_tx_axis_tvalid,udp_tx_axis_tkeep,udp_tx_axis_tdata};
 logic ip_payload_fifo_alfull;
 logic ip_payload_fifo_empty;
 logic [WIDTH-1:0]ip_payload_fifo_dout;
@@ -114,7 +125,7 @@ logic ip_desc_fifo_rden_next,ip_desc_fifo_rden_reg = 'b0;
 logic ip_desc_fifo_wren_next,ip_desc_fifo_wren_reg = 'b0;
 
 
-assign udp_tx_axis.tready = ~ip_payload_fifo_alfull;
+assign udp_tx_axis_tready = ~ip_payload_fifo_alfull;
 
 xpm_fifo_sync #(
       .CASCADE_HEIGHT       (CASCADE_HEIGHT      ),       
@@ -145,7 +156,7 @@ xpm_fifo_sync #(
       .rd_en                (ip_payload_fifo_rden_next),               
       .rst                  (rst),                  
       .wr_clk               (clk),              
-      .wr_en                (udp_tx_axis.tready & udp_tx_axis.tvalid)            
+      .wr_en                (udp_tx_axis_tready & udp_tx_axis_tvalid)            
 );
 
 xpm_fifo_sync #(
@@ -182,7 +193,7 @@ xpm_fifo_sync #(
 
 always_comb begin 
     ip_desc_fifo_wren_next = 1'b0;
-    if(udp_tx_axis.tvalid & udp_tx_axis.tlast & udp_tx_axis.tready)begin 
+    if(udp_tx_axis_tvalid & udp_tx_axis_tlast & udp_tx_axis_tready)begin 
         ip_desc_fifo_wren_next = 1'b1;
     end
 end
@@ -379,7 +390,13 @@ typedef enum logic[4:0]{
 
 ip_send ip_send_next, ip_send_reg = IP_SEND_IDLE;
 
-axis_if ip_tx_axis_init();
+// header stage output (plain signals)
+logic [511:0] ip_tx_axis_init_tdata;
+logic [63:0]  ip_tx_axis_init_tkeep;
+logic         ip_tx_axis_init_tvalid;
+logic         ip_tx_axis_init_tlast;
+logic         ip_tx_axis_init_tuser;
+logic         ip_tx_axis_init_tready;
 
 always_comb begin 
     ip_send_next = ip_send_reg;
@@ -389,10 +406,10 @@ always_comb begin
     ip_residual_data_next = ip_residual_data_reg;
     ip_residual_keep_next = ip_residual_keep_reg;
 
-    ip_tx_axis_init.tvalid = 'b0;
-    ip_tx_axis_init.tdata  = 'b0;
-    ip_tx_axis_init.tlast  = 'b0;
-    ip_tx_axis_init.tkeep  = 'b0;
+    ip_tx_axis_init_tvalid = 'b0;
+    ip_tx_axis_init_tdata  = 'b0;
+    ip_tx_axis_init_tlast  = 'b0;
+    ip_tx_axis_init_tkeep  = 'b0;
 
     case(ip_send_reg)
         IP_SEND_IDLE : begin 
@@ -410,32 +427,32 @@ always_comb begin
         // 44 datagram bytes (beat lanes 0..43) in lanes 20..63; the remaining
         // 20 bytes of the beat (lanes 44..63) are carried into the next beat
         IP_SEND_DES0 : begin 
-            if(ip_tx_axis_init.tready) begin 
-                ip_tx_axis_init.tdata[7:0]     = {ip_version, header_len};
-                ip_tx_axis_init.tdata[15:8]    = 8'h00;
-                ip_tx_axis_init.tdata[23:16]   = ip_header_length[15:8];
-                ip_tx_axis_init.tdata[31:24]   = ip_header_length[7:0];
-                ip_tx_axis_init.tdata[39:32]   = ip_header_idcode[15:8];
-                ip_tx_axis_init.tdata[47:40]   = ip_header_idcode[7:0];
-                ip_tx_axis_init.tdata[55:48]   = 8'h40;
-                ip_tx_axis_init.tdata[63:56]   = 8'h00;
-                ip_tx_axis_init.tdata[71:64]   = TTL;
-                ip_tx_axis_init.tdata[79:72]   = ip_header_type;
-                ip_tx_axis_init.tdata[87:80]   = ip_header_checksum[15:8];
-                ip_tx_axis_init.tdata[95:88]   = ip_header_checksum[7:0];
-                ip_tx_axis_init.tdata[103:96]  = src_ip_addr[31:24];
-                ip_tx_axis_init.tdata[111:104] = src_ip_addr[23:16];
-                ip_tx_axis_init.tdata[119:112] = src_ip_addr[15:8];
-                ip_tx_axis_init.tdata[127:120] = src_ip_addr[7:0];
-                ip_tx_axis_init.tdata[135:128] = dst_ip_addr[31:24];
-                ip_tx_axis_init.tdata[143:136] = dst_ip_addr[23:16];
-                ip_tx_axis_init.tdata[151:144] = dst_ip_addr[15:8];
-                ip_tx_axis_init.tdata[159:152] = dst_ip_addr[7:0];
-                ip_tx_axis_init.tkeep[19:0]    = 20'hf_ffff;
+            if(ip_tx_axis_init_tready) begin 
+                ip_tx_axis_init_tdata[7:0]     = {ip_version, header_len};
+                ip_tx_axis_init_tdata[15:8]    = 8'h00;
+                ip_tx_axis_init_tdata[23:16]   = ip_header_length[15:8];
+                ip_tx_axis_init_tdata[31:24]   = ip_header_length[7:0];
+                ip_tx_axis_init_tdata[39:32]   = ip_header_idcode[15:8];
+                ip_tx_axis_init_tdata[47:40]   = ip_header_idcode[7:0];
+                ip_tx_axis_init_tdata[55:48]   = 8'h40;
+                ip_tx_axis_init_tdata[63:56]   = 8'h00;
+                ip_tx_axis_init_tdata[71:64]   = TTL;
+                ip_tx_axis_init_tdata[79:72]   = ip_header_type;
+                ip_tx_axis_init_tdata[87:80]   = ip_header_checksum[15:8];
+                ip_tx_axis_init_tdata[95:88]   = ip_header_checksum[7:0];
+                ip_tx_axis_init_tdata[103:96]  = src_ip_addr[31:24];
+                ip_tx_axis_init_tdata[111:104] = src_ip_addr[23:16];
+                ip_tx_axis_init_tdata[119:112] = src_ip_addr[15:8];
+                ip_tx_axis_init_tdata[127:120] = src_ip_addr[7:0];
+                ip_tx_axis_init_tdata[135:128] = dst_ip_addr[31:24];
+                ip_tx_axis_init_tdata[143:136] = dst_ip_addr[23:16];
+                ip_tx_axis_init_tdata[151:144] = dst_ip_addr[15:8];
+                ip_tx_axis_init_tdata[159:152] = dst_ip_addr[7:0];
+                ip_tx_axis_init_tkeep[19:0]    = 20'hf_ffff;
 
-                ip_tx_axis_init.tdata[511:160] = ip_payload_tdata[351:0];
-                ip_tx_axis_init.tkeep[63:20]   = ip_payload_tkeep[43:0];
-                ip_tx_axis_init.tvalid         = 1'b1;
+                ip_tx_axis_init_tdata[511:160] = ip_payload_tdata[351:0];
+                ip_tx_axis_init_tkeep[63:20]   = ip_payload_tkeep[43:0];
+                ip_tx_axis_init_tvalid         = 1'b1;
 
                 // the whole beat is consumed, the upper 20 bytes stay behind
                 ip_payload_fifo_rden_next = 1'b1;
@@ -444,16 +461,16 @@ always_comb begin
 
                 if (ip_payload_tlast && !(|ip_payload_tkeep[63:44])) begin
                     // datagram ends inside the lower 44 bytes: packet complete
-                    ip_tx_axis_init.tlast = 1'b1;
+                    ip_tx_axis_init_tlast = 1'b1;
                     ip_send_next = IP_SEND_IDLE;
                 end
                 else if (ip_payload_tlast) begin
                     // end lies in the carried 20 bytes: one closing beat follows
-                    ip_tx_axis_init.tlast = 1'b0;
+                    ip_tx_axis_init_tlast = 1'b0;
                     ip_send_next = IP_SEND_DAT1;
                 end
                 else begin
-                    ip_tx_axis_init.tlast = 1'b0;
+                    ip_tx_axis_init_tlast = 1'b0;
                     ip_send_next = IP_SEND_DAT0;
                 end                
             end
@@ -462,12 +479,12 @@ always_comb begin
         // steady state: the 20 carried bytes in lanes 0..19 followed by the
         // first 44 bytes of the next datagram beat in lanes 20..63
         IP_SEND_DAT0 : begin 
-            if(ip_tx_axis_init.tready) begin 
-                ip_tx_axis_init.tdata[159:0]   = ip_residual_data_reg;
-                ip_tx_axis_init.tkeep[19:0]    = ip_residual_keep_reg;
-                ip_tx_axis_init.tdata[511:160] = ip_payload_tdata[351:0];
-                ip_tx_axis_init.tkeep[63:20]   = ip_payload_tkeep[43:0];
-                ip_tx_axis_init.tvalid         = 1'b1;
+            if(ip_tx_axis_init_tready) begin 
+                ip_tx_axis_init_tdata[159:0]   = ip_residual_data_reg;
+                ip_tx_axis_init_tkeep[19:0]    = ip_residual_keep_reg;
+                ip_tx_axis_init_tdata[511:160] = ip_payload_tdata[351:0];
+                ip_tx_axis_init_tkeep[63:20]   = ip_payload_tkeep[43:0];
+                ip_tx_axis_init_tvalid         = 1'b1;
 
                 // remain valid while the output fifo is full: pop exactly one
                 // payload beat per accepted output beat
@@ -477,16 +494,16 @@ always_comb begin
 
                 if (ip_payload_tlast && !(|ip_payload_tkeep[63:44])) begin
                     // last beat of the datagram and nothing left to carry
-                    ip_tx_axis_init.tlast = 1'b1;
+                    ip_tx_axis_init_tlast = 1'b1;
                     ip_send_next = IP_SEND_IDLE;
                 end
                 else if (ip_payload_tlast) begin
                     // the carried 20 bytes contain the frame end
-                    ip_tx_axis_init.tlast = 1'b0;
+                    ip_tx_axis_init_tlast = 1'b0;
                     ip_send_next = IP_SEND_DAT1;
                 end
                 else begin
-                    ip_tx_axis_init.tlast = 1'b0;
+                    ip_tx_axis_init_tlast = 1'b0;
                     ip_send_next = IP_SEND_DAT0;
                 end
             end                
@@ -495,11 +512,11 @@ always_comb begin
         // closing beat: only the carried 20 bytes, their keep pattern marks the
         // real end of the packet
         IP_SEND_DAT1 : begin 
-            if(ip_tx_axis_init.tready) begin 
-                ip_tx_axis_init.tdata[159:0] = ip_residual_data_reg;
-                ip_tx_axis_init.tkeep[19:0]  = ip_residual_keep_reg;
-                ip_tx_axis_init.tvalid       = 1'b1;
-                ip_tx_axis_init.tlast        = 1'b1;
+            if(ip_tx_axis_init_tready) begin 
+                ip_tx_axis_init_tdata[159:0] = ip_residual_data_reg;
+                ip_tx_axis_init_tkeep[19:0]  = ip_residual_keep_reg;
+                ip_tx_axis_init_tvalid       = 1'b1;
+                ip_tx_axis_init_tlast        = 1'b1;
 
                 ip_send_next = IP_SEND_IDLE;
             end            
@@ -545,21 +562,21 @@ reg [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_rd_ptr_reg = 0;
 wire out_fifo_full = out_fifo_wr_ptr_reg == (out_fifo_rd_ptr_reg ^ {1'b1, {OUTPUT_FIFO_ADDR_WIDTH{1'b0}}});
 wire out_fifo_empty = out_fifo_wr_ptr_reg == out_fifo_rd_ptr_reg;
 
-assign ip_tx_axis_init.tready = !out_fifo_full;
+assign ip_tx_axis_init_tready = !out_fifo_full;
 
 
 always @(posedge clk) begin
-    frame_tx_axis_tvalid_reg <= frame_tx_axis_tvalid_reg && !ip_tx_axis.tready;
+    frame_tx_axis_tvalid_reg <= frame_tx_axis_tvalid_reg && !ip_tx_axis_tready;
 
-    if (!out_fifo_full && ip_tx_axis_init.tvalid) begin
-        out_fifo_wdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ip_tx_axis_init.tdata;
-        out_fifo_wstrb[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ip_tx_axis_init.tkeep;
-        out_fifo_eop[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]]   <= ip_tx_axis_init.tlast;     
+    if (!out_fifo_full && ip_tx_axis_init_tvalid) begin
+        out_fifo_wdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ip_tx_axis_init_tdata;
+        out_fifo_wstrb[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ip_tx_axis_init_tkeep;
+        out_fifo_eop[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]]   <= ip_tx_axis_init_tlast;     
 
         out_fifo_wr_ptr_reg <= out_fifo_wr_ptr_reg + 1;
     end
 
-    if (!out_fifo_empty && (!frame_tx_axis_tvalid_reg || ip_tx_axis.tready)) begin
+    if (!out_fifo_empty && (!frame_tx_axis_tvalid_reg || ip_tx_axis_tready)) begin
         frame_tx_axis_tdata_reg <= out_fifo_wdata[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
         frame_tx_axis_tkeep_reg <= out_fifo_wstrb[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
         frame_tx_axis_tlast_reg <= out_fifo_eop[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
@@ -574,10 +591,10 @@ always @(posedge clk) begin
     end
 end
 
-assign ip_tx_axis.tdata = frame_tx_axis_tdata_reg ;
-assign ip_tx_axis.tkeep = frame_tx_axis_tkeep_reg ;
-assign ip_tx_axis.tlast = frame_tx_axis_tlast_reg ;
-assign ip_tx_axis.tvalid= frame_tx_axis_tvalid_reg;
+assign ip_tx_axis_tdata = frame_tx_axis_tdata_reg ;
+assign ip_tx_axis_tkeep = frame_tx_axis_tkeep_reg ;
+assign ip_tx_axis_tlast = frame_tx_axis_tlast_reg ;
+assign ip_tx_axis_tvalid= frame_tx_axis_tvalid_reg;
 
 
 endmodule

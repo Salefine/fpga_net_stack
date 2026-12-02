@@ -37,10 +37,37 @@ module udp_layer_100g(
     input   logic [31:0]  recv_dst_ip_addr,    // destination address of the current frame
     input   logic [31:0]  recv_src_ip_addr,    // source address of the current frame
 
-    axis_if.rx_master app_rx_axis,
-    axis_if.rx_slave  udp_rx_axis,
-    axis_if.master    udp_tx_axis,
-    axis_if.slave     app_tx_axis
+    /* application receive (standard axi4-stream) */
+    output wire  [511:0] app_rx_axis_tdata,
+    output wire  [63:0] app_rx_axis_tkeep,
+    output wire        app_rx_axis_tvalid,
+    output wire        app_rx_axis_tlast,
+    output wire        app_rx_axis_tuser,
+    input  wire        app_rx_axis_tready,
+
+    /* udp datagrams from the ip layer */
+    input  wire  [511:0] udp_rx_axis_tdata,
+    input  wire  [63:0] udp_rx_axis_tkeep,
+    input  wire        udp_rx_axis_tvalid,
+    input  wire        udp_rx_axis_tlast,
+    input  wire        udp_rx_axis_tuser,
+    output wire        udp_rx_axis_tready,
+
+    /* udp datagrams to the ip layer */
+    output wire  [511:0] udp_tx_axis_tdata,
+    output wire  [63:0] udp_tx_axis_tkeep,
+    output wire        udp_tx_axis_tvalid,
+    output wire        udp_tx_axis_tlast,
+    output wire        udp_tx_axis_tuser,
+    input  wire        udp_tx_axis_tready,
+
+    /* application transmit */
+    input  wire  [511:0] app_tx_axis_tdata,
+    input  wire  [63:0] app_tx_axis_tkeep,
+    input  wire        app_tx_axis_tvalid,
+    input  wire        app_tx_axis_tlast,
+    input  wire        app_tx_axis_tuser,
+    output wire        app_tx_axis_tready
 );
 
 udp_tx_100g tx_inst(
@@ -51,8 +78,21 @@ udp_tx_100g tx_inst(
     .configure_done(configure_done),
 	.clk(clk),
     .rst(rst),	  
-    .app_tx_axis_if(app_tx_axis),
-	.udp_tx_axis_if(udp_tx_axis) 
+    /* application payload (standard axi4-stream) */
+    .app_tx_axis_tdata(app_tx_axis_tdata),
+    .app_tx_axis_tkeep(app_tx_axis_tkeep),
+    .app_tx_axis_tvalid(app_tx_axis_tvalid),
+    .app_tx_axis_tlast(app_tx_axis_tlast),
+    .app_tx_axis_tuser(app_tx_axis_tuser),
+    .app_tx_axis_tready(app_tx_axis_tready),
+
+    /* udp datagrams to the ip layer */
+    .udp_tx_axis_tdata(udp_tx_axis_tdata),
+    .udp_tx_axis_tkeep(udp_tx_axis_tkeep),
+    .udp_tx_axis_tvalid(udp_tx_axis_tvalid),
+    .udp_tx_axis_tlast(udp_tx_axis_tlast),
+    .udp_tx_axis_tuser(udp_tx_axis_tuser),
+    .udp_tx_axis_tready(udp_tx_axis_tready)
 );
 
 udp_rx_100g rx_inst(
@@ -62,8 +102,21 @@ udp_rx_100g rx_inst(
     .dst_udp_port(udp_dst_port),
     .clk(clk),
     .rst(rst),
-    .udp_rx_axis_if(udp_rx_axis),
-    .app_rx_axis_if(app_rx_axis)
+    /* udp datagrams from the ip layer */
+    .udp_rx_axis_tdata(udp_rx_axis_tdata),
+    .udp_rx_axis_tkeep(udp_rx_axis_tkeep),
+    .udp_rx_axis_tvalid(udp_rx_axis_tvalid),
+    .udp_rx_axis_tlast(udp_rx_axis_tlast),
+    .udp_rx_axis_tuser(udp_rx_axis_tuser),
+    .udp_rx_axis_tready(udp_rx_axis_tready),
+
+    /* udp payload to the application */
+    .app_rx_axis_tdata(app_rx_axis_tdata),
+    .app_rx_axis_tkeep(app_rx_axis_tkeep),
+    .app_rx_axis_tvalid(app_rx_axis_tvalid),
+    .app_rx_axis_tlast(app_rx_axis_tlast),
+    .app_rx_axis_tuser(app_rx_axis_tuser),
+    .app_rx_axis_tready(app_rx_axis_tready)
 );
 
 endmodule

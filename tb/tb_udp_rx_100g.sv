@@ -55,6 +55,7 @@ axis_if udp_if();   // ip layer -> udp_rx_100g
 axis_if app_if();   // udp_rx_100g -> application
 
 integer errors = 0;
+reg     in_stall_seen = 1'b0;
 
 udp_rx_100g dut (
     .recv_src_ip_addr (recv_src_ip_addr),
@@ -63,8 +64,19 @@ udp_rx_100g dut (
     .dst_udp_port     (dst_udp_port    ),
     .clk              (clk             ),
     .rst              (rst             ),
-    .udp_rx_axis_if   (udp_if          ),
-    .app_rx_axis_if   (app_if          )
+    .udp_rx_axis_tdata (udp_if.tdata),
+    .udp_rx_axis_tkeep (udp_if.tkeep),
+    .udp_rx_axis_tvalid (udp_if.tvalid),
+    .udp_rx_axis_tlast (udp_if.tlast),
+    .udp_rx_axis_tuser (udp_if.tuser),
+    .udp_rx_axis_tready (udp_if.tready),
+
+    .app_rx_axis_tdata (app_if.tdata),
+    .app_rx_axis_tkeep (app_if.tkeep),
+    .app_rx_axis_tvalid (app_if.tvalid),
+    .app_rx_axis_tlast (app_if.tlast),
+    .app_rx_axis_tuser (app_if.tuser),
+    .app_rx_axis_tready (app_if.tready)
 );
 
 always #CLK_HALF clk = ~clk;
@@ -74,10 +86,8 @@ always #CLK_HALF clk = ~clk;
 // --------------------------------------------------------------------------
 reg [7:0] frame_bytes [0:16383];
 
-// Output monitor: the output has no backpressure, a beat is presented for
-// exactly one cycle whenever tvalid is high, so every presented beat is
-// captured on tvalid alone.  app_if.tready is held low the whole run to
-// prove the dut never waits for it.
+// Output monitor: a beat transfers on tvalid && tready.  app_ready is driven
+// by the stimulus so that the queue only holds accepted beats.
 localparam integer Q_DEPTH = 16384;
 reg [511:0] q_data [0:Q_DEPTH-1];
 reg [63:0]  q_keep [0:Q_DEPTH-1];
@@ -86,8 +96,11 @@ reg         q_user [0:Q_DEPTH-1];
 integer     q_wr = 0;
 integer     q_rd = 0;
 
+reg app_ready = 1'b1;
+assign app_if.tready = app_ready;
+
 always @(posedge clk) begin
-    if (!rst && app_if.tvalid) begin
+    if (!rst && app_if.tvalid && app_if.tready) begin
         q_data[q_wr] = app_if.tdata;
         q_keep[q_wr] = app_if.tkeep;
         q_last[q_wr] = app_if.tlast;
@@ -96,12 +109,38 @@ always @(posedge clk) begin
     end
 end
 
-// protocol checks: input must never backpressure
+// protocol checks: tvalid/tdata must be held stable while the beat waits, and
+// the input may only be stalled while the output FIFO is almost full
+reg [511:0] pend_data;
+reg [63:0]  pend_keep;
+reg         pend_last;
+reg         pend_waiting = 1'b0;
 always @(posedge clk) begin
-    if (!rst && udp_if.tvalid && udp_if.tready !== 1'b1) begin
-        $display("ERROR %0t: udp_rx_axis_if.tready=%b (must be constant 1)",
-                 $time, udp_if.tready);
-        errors = errors + 1;
+    if (rst) begin
+        pend_waiting <= 1'b0;
+    end
+    else begin
+        if (udp_if.tvalid && !udp_if.tready) begin
+            if (pend_waiting &&
+                (udp_if.tdata !== pend_data || udp_if.tkeep !== pend_keep ||
+                 udp_if.tlast !== pend_last)) begin
+                $display("ERROR %0t: input beat changed while tready was low", $time);
+                errors = errors + 1;
+            end
+            pend_data    <= udp_if.tdata;
+            pend_keep    <= udp_if.tkeep;
+            pend_last    <= udp_if.tlast;
+            pend_waiting <= 1'b1;
+        end
+        else begin
+            pend_waiting <= 1'b0;
+        end
+
+        // only the FIFO occupancy may stall the input
+        if (!udp_if.tready && !dut.out_fifo_almost_full && dut.reg0_ready) begin
+            $display("ERROR %0t: udp_rx_axis_if.tready low without almost_full", $time);
+            errors = errors + 1;
+        end
     end
 end
 
@@ -168,7 +207,7 @@ task automatic load_hello;
 endtask
 
 // --------------------------------------------------------------------------
-// input driver: one beat per clock, never waits for tready (there is none)
+// input driver: one beat per clock, but it must wait for tready
 // --------------------------------------------------------------------------
 // destination / source port written into the udp header, overridden by the
 // port-filter tests
@@ -184,7 +223,7 @@ localparam integer CKSUM_OK   = 0,   // correct checksum
 // after the last beat of the frame (0 = next header beat immediately follows)
 task automatic send_udp(input integer plen, input integer cksum_mode,
                         input integer frame_err, input integer gap);
-    integer total, beats, b, j, g;
+    integer total, beats, b, j, g, stall;
     reg [15:0] cksum;
     reg [511:0] d;
     reg [63:0]  k;
@@ -224,8 +263,21 @@ task automatic send_udp(input integer plen, input integer cksum_mode,
             udp_if.tlast  = (b == beats - 1);
             udp_if.tuser  = (b == beats - 1) ? (frame_err != 0) : 1'b0;
             udp_if.tvalid = 1'b1;
+            stall = 0;
+            while (!udp_if.tready) begin
+                @(negedge clk);
+                stall = stall + 1;
+                if (stall > 20000) $fatal(1, "udp_rx input stalled for good");
+            end
             @(posedge clk);
         end
+
+        // 至少一拍空闲: 否则最后一拍会一直挂在总线上被重复接收
+        // (调用 send_udp 之后还有 read_frame, 期间 tvalid 必须已撤销)
+        @(negedge clk);
+        udp_if.tvalid = 1'b0;
+        udp_if.tlast  = 1'b0;
+        udp_if.tuser  = 1'b0;
 
         for (g = 0; g < gap; g = g + 1) begin
             @(negedge clk);
@@ -359,7 +411,6 @@ initial begin
     udp_if.tlast  = 1'b0;
     udp_if.tuser  = 1'b0;
     udp_if.tvalid = 1'b0;
-    app_if.tready = 1'b0;   // ignored by the dut, held low the whole run
 
     // reset
     repeat (6) @(posedge clk);
@@ -467,13 +518,47 @@ initial begin
     if (check_frame(5000, "long", 1'b0)) errors = errors + 1;
     else $display("OK   long: 5000-byte datagram verified");
 
-    // ============ 10. nothing left behind ================================
+    // ============ 10. input backpressure =================================
+    // a 16000 byte datagram (251 beats) cannot fit in the 256-entry output
+    // fifo while the application is stalled, so the dut must lower
+    // udp_rx_axis_if.tready; nothing may be lost when it is released again
+    $display("--- test 10: input backpressure ---");
+    fill_payload(16000);
+    app_ready    = 1'b0;
+    in_stall_seen = 1'b0;
+    fork
+        begin : bp_watch
+            integer w;
+            w = 0;
+            // wait for the dut to stall the input because the fifo is full
+            while (!in_stall_seen && (w < 20000)) begin
+                @(negedge clk);
+                w = w + 1;
+                if (!udp_if.tready && udp_if.tvalid) in_stall_seen = 1'b1;
+            end
+            // hold the stall for a while, then release the application side
+            repeat (64) @(negedge clk);
+            app_ready = 1'b1;
+        end
+        send_udp(16000, CKSUM_OK, 1'b0, 1);
+    join
+    if (!in_stall_seen) begin
+        $display("ERROR backpressure: udp_rx_axis_if.tready never dropped");
+        errors = errors + 1;
+    end else begin
+        $display("OK   backpressure: udp_rx_axis_if.tready dropped while the fifo filled");
+    end
+    read_frame();
+    if (check_frame(16000, "backpressure", 1'b0)) errors = errors + 1;
+    else $display("OK   backpressure: 16000-byte datagram intact after the stall");
+
+    // ============ 11. nothing left behind ================================
     repeat (32) @(posedge clk);
     if (q_wr != q_rd) begin
         $display("ERROR leftover: %0d beat(s) still queued", q_wr - q_rd);
         errors = errors + 1;
     end else begin
-        $display("OK   leftover: no stray beats, nothing lost (tready was 0 the whole run)");
+        $display("OK   leftover: no stray beats, nothing lost");
     end
 
     // ============ summary ================================================

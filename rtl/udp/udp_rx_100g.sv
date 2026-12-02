@@ -1,12 +1,15 @@
 /****************************************************************************
  * @file    udp_rx_100g.sv
  * @brief   UDP接收, 512bit数据通路: 首部解析/端口过滤/校验和检查/剔除
- *          8字节udp首部. 输入输出均无反压: 输入每个时钟接收一拍,
- *          输出侧延迟线结果直接呈现, 不采样app侧tready, 下游必须在
- *          tvalid有效的那一拍取走数据.
+ *          8字节udp首部. 输入输出均支持AXI反压:
+ *            输出: 弹性FIFO(256) + 输出寄存器, 下游tready只驱动FIFO的rd_en
+ *            输入: udp_rx_axis_tready = ~in_stall & reg0_ready
+ *                  in_stall  = 输出FIFO占用 >= 256-16 (留出在途拍余量)
+ *                  reg0_ready= reg0空 或 打包器本拍可消费(非PK_TAIL)
+ *          反压只掐输入、不冻结流水, 数据与校验和判决的相对时序不变.
  * @author  zzhi (zzhi4832@gmail.com)
- * @version 1.2
- * @date    2026-11-23
+ * @version 1.3
+ * @date    2026-12-02
  * 
  * @par :
  * ___________________________________________________________________________
@@ -36,6 +39,16 @@
  * |               |             |                  |    app侧tready, 下游须  |
  * |               |             |                  |    在tvalid当拍取走数据 |
  * |---------------|-------------|------------------|------------------------|
+ * |   2026-12-02  |   v1.3      |                  | 1. 输出加弹性FIFO+输出寄存器, 恢复输出反压 |
+ * |               |             |                  | 2. 新增输入侧反压      |
+ * |               |             |                  |    tready=~in_stall & |
+ * |               |             |                  |    reg0_ready          |
+ * |               |             |                  | 3. reg0加valid/ready握手,|
+ * |               |             |                  |    不再重复消费    |
+ * |               |             |                  | 4. PK_BODY每拍更新残留,|
+ * |               |             |                  |    PK_TAIL读残留寄存器|
+ * |               |             |                  | 5. 被过滤帧不再进打包器|
+ * |---------------|-------------|------------------|------------------------|
  * 
  * @copyright Copyright (c) 2026 zzhi
  * ***************************************************************************/
@@ -47,21 +60,30 @@
 `include "define.svh"
 
 module udp_rx_100g (
-    input  logic [31:0]recv_src_ip_addr,   
-    input  logic [31:0]recv_dst_ip_addr,     
+    input  wire  [31:0]recv_src_ip_addr,   
+    input  wire  [31:0]recv_dst_ip_addr,     
                                            
-    input  logic [15:0]local_udp_port,  
-    input  logic [15:0]dst_udp_port,    
+    input  wire  [15:0]local_udp_port,  
+    input  wire  [15:0]dst_udp_port,    
           
-	input  logic clk,
-    input  logic rst,
-	/* udp tx axis interface */		  
-    axis_if.rx_slave  udp_rx_axis_if,
-	/* tx axis interface to ip */
-	axis_if.rx_master app_rx_axis_if  
-);
+	input  wire  clk,
+    input  wire  rst,
+    /* udp datagrams from the ip layer (standard axi4-stream) */
+    input  wire  [511:0] udp_rx_axis_tdata,
+    input  wire  [63:0] udp_rx_axis_tkeep,
+    input  wire        udp_rx_axis_tvalid,
+    input  wire        udp_rx_axis_tlast,
+    input  wire        udp_rx_axis_tuser,
+    output wire        udp_rx_axis_tready,
 
-//---------------------------------------------------------------
+    /* udp payload to the application (standard axi4-stream) */
+    output wire  [511:0] app_rx_axis_tdata,
+    output wire  [63:0] app_rx_axis_tkeep,
+    output wire        app_rx_axis_tvalid,
+    output wire        app_rx_axis_tlast,
+    output wire        app_rx_axis_tuser,
+    input  wire        app_rx_axis_tready
+);
 
 typedef enum logic[4:0]{
     RECV_DES = 5'b00001,
@@ -73,41 +95,15 @@ typedef enum logic[4:0]{
 
 recv_state  recv_state_next,recv_state_reg = RECV_DES;
 
-//----------------------------------------------------------------
-// 输入输出均无反压: 输入每拍接收, 输出侧延迟线结果直接呈现,
-// 由上层保证平均消费速率, 数据拍不缓存.
-//----------------------------------------------------------------
-// 无输入反压: ip层每个时钟都可以交来一拍数据
-assign udp_rx_axis_if.tready = 1'b1;
+// 新增: 本拍属于端口匹配的数据报, 可以进入打包器
+logic datapath_accept;
 
-//-----------------------------------------------------------------------
-// 按字节使能掩码取出一个网络序16bit校验和字, 奇数尾字节高位补0
-//-----------------------------------------------------------------------
-function automatic logic [15:0] beat_word(
-    input logic [511:0] data,
-    input logic [63:0]  keep,
-    input integer       idx
-);
-    logic [1:0] mask;
-    begin
-        mask = keep[2*idx +: 2];
-        case (mask)
-            2'b11  : beat_word = {data[16*idx +: 8], data[16*idx+8 +: 8]};
-            2'b01  : beat_word = {data[16*idx +: 8], 8'h00};
-            2'b10  : beat_word = {8'h00, data[16*idx+8 +: 8]};
-            default: beat_word = 16'h0000;
-        endcase
-    end
-endfunction
-
-//-----------------------------------------------------------------------
-
+logic [15:0] checksum_payload_reg[0:31] = '{default: 'b0};
+logic [15:0] checksum_payload[0:31] = '{default: 'b0};
+logic [15:0] checksum_temp_load[0:31] = '{default: 'b0};
 logic [15:0] checksum_header0_next,checksum_header0_reg = 'b0;
 logic [15:0] checksum_header1_next,checksum_header1_reg = 'b0;
 logic [15:0] checksum_header2_next,checksum_header2_reg = 'b0;
-
-logic [15:0] checksum_payload_next[0:31]; 
-logic [15:0] checksum_payload_reg[0:31]; 
 
 logic [15:0] checksum_eth0_reg = 'b0; 
 logic [15:0] checksum_eth1_reg = 'b0; 
@@ -115,242 +111,99 @@ logic [15:0] checksum_eth2_reg = 'b0;
 logic [15:0] checksum_eth3_reg = 'b0; 
 logic [15:0] checksum_eth4_reg = 'b0; 
 logic [15:0] checksum_eth5_reg = 'b0; 
+logic [15:0] checksum_final = 'b0;
 
 logic [15:0]  recv_dst_port,recv_dst_port_reg = 'b0;
 logic [15:0]  recv_src_port,recv_src_port_reg = 'b0;
 logic [15:0]  recv_length  ,recv_length_reg = 'b0;
 logic [15:0]  recv_checksum,recv_checksum_reg = 'b0;
 
-// RECV_SUC期间下一帧的首部拍就可能到达(无反压), 所以SUC与DES一样解析首部
-wire header_slot = (recv_state_reg == RECV_DES) || (recv_state_reg == RECV_SUC)
-                || (recv_state_reg == RECV_FAI);
+// internal pipeline registers (plain signals, no interface)
+logic [511:0] app_rx_axis_reg0_tdata;
+logic [63:0]  app_rx_axis_reg0_tkeep;
+logic         app_rx_axis_reg0_tvalid;
+logic         app_rx_axis_reg0_tlast;
+logic         app_rx_axis_reg0_tuser;
+logic         app_rx_axis_reg0_tready;
+logic [511:0] app_rx_axis_reg1_tdata;
+logic [63:0]  app_rx_axis_reg1_tkeep;
+logic         app_rx_axis_reg1_tvalid;
+logic         app_rx_axis_reg1_tlast;
+logic         app_rx_axis_reg1_tuser;
+logic         app_rx_axis_reg1_tready;
 
-logic datagram_match;
-logic beat_accepted;
+//-------------------------------------------------------------------------
+// 1. 
+//  接收UDP数据包并且计算校验和, 端口过滤, 只接收目的端口为local_udp_port的包, 
+//  其他包直接丢弃
+//-------------------------------------------------------------------------
 
 always_comb begin 
     recv_state_next = recv_state_reg;
-
-    checksum_header0_next = checksum_header0_reg;
-    checksum_header1_next = checksum_header1_reg;
-    checksum_header2_next = checksum_header2_reg; 
-
-    checksum_payload_next = checksum_payload_reg;
-
+    
     recv_dst_port = recv_dst_port_reg;
     recv_src_port = recv_src_port_reg;
     recv_length = recv_length_reg;
     recv_checksum = recv_checksum_reg;
-
-    datagram_match = 1'b0;
-    // 进入数据通路的数据拍: 端口匹配的首部拍 + 本帧的后续载荷拍
-    beat_accepted  = 1'b0;
-
+    
     case (recv_state_reg)
-        RECV_DES, RECV_SUC, RECV_FAI : begin 
-            if (udp_rx_axis_if.tvalid) begin
-                recv_dst_port = {udp_rx_axis_if.tdata[23:16],udp_rx_axis_if.tdata[31:24]};
-                recv_src_port = {udp_rx_axis_if.tdata[7:0]  ,udp_rx_axis_if.tdata[15:8]};
-                recv_length   = {udp_rx_axis_if.tdata[39:32],udp_rx_axis_if.tdata[47:40]};
-                recv_checksum = {udp_rx_axis_if.tdata[55:48],udp_rx_axis_if.tdata[63:56]};
-                datagram_match = (recv_dst_port == local_udp_port) && (recv_src_port == dst_udp_port);
-                beat_accepted  = datagram_match;
-                // 目的/源端口过滤: 不匹配的数据报整帧丢弃,
-                // 不写输出FIFO也不参与校验和
-                if (!datagram_match) begin
-                    recv_state_next = udp_rx_axis_if.tlast ? RECV_DES : RECV_DRP;
+        RECV_DES ,RECV_SUC ,RECV_FAI : begin 
+            if (udp_rx_axis_tvalid & udp_rx_axis_tready) begin
+                recv_dst_port = {udp_rx_axis_tdata[23:16],udp_rx_axis_tdata[31:24]};
+                recv_src_port = {udp_rx_axis_tdata[7:0]  ,udp_rx_axis_tdata[15:8]};
+                recv_length   = {udp_rx_axis_tdata[39:32],udp_rx_axis_tdata[47:40]};
+                recv_checksum = {udp_rx_axis_tdata[55:48],udp_rx_axis_tdata[63:56]};  
+                // destination-port filter: datagrams not addressed to the
+                // local port are drained without entering the datapath
+                // (nothing is written to the output FIFO)
+                if (recv_dst_port != local_udp_port || (dst_udp_port != recv_src_port)) begin
+                    recv_state_next = udp_rx_axis_tlast ? RECV_DES : RECV_DRP;
                 end else begin
-                    recv_state_next = udp_rx_axis_if.tlast ? RECV_SUC : RECV_DAT;
-                end  
+                    recv_state_next = udp_rx_axis_tlast ? RECV_SUC : RECV_DAT;
+                end
+
                 checksum_header0_next = calc_checksum(recv_src_ip_addr[15:0],recv_src_ip_addr[31:16]);
                 checksum_header1_next = calc_checksum(recv_dst_ip_addr[15:0],recv_dst_ip_addr[31:16]);
                 checksum_header2_next = calc_checksum(8'h11, recv_length);
-                if (datagram_match) begin
-                    // 首部拍整拍参与校验和(udp首部4个字 + 首段载荷),
-                    // 同时复位本帧的累加器
-                    for (integer i = 0; i < 32; i++) begin
-                        checksum_payload_next[i] = beat_word(udp_rx_axis_if.tdata, udp_rx_axis_if.tkeep, i);
-                    end
-                end
+                
             end else begin 
                 recv_state_next = RECV_DES;
             end
         end
 
-
         RECV_DRP : begin 
-            // 丢弃帧的剩余拍: 不写输出FIFO, 不参与校验和
-            if(udp_rx_axis_if.tvalid)begin 
-                recv_state_next = udp_rx_axis_if.tlast ? RECV_DES : RECV_DRP;
+            // drain the remaining beats of a datagram addressed to another
+            // port; no FIFO writes, so no almost-full gating is needed
+            if(udp_rx_axis_tready & udp_rx_axis_tvalid)begin 
+                recv_state_next = udp_rx_axis_tlast ? RECV_DES : RECV_DRP;
             end else begin 
                 recv_state_next = RECV_DRP;
             end
         end
-
+        
         RECV_DAT : begin 
-            if (udp_rx_axis_if.tvalid) begin
-                beat_accepted = 1'b1;
-                if(udp_rx_axis_if.tlast)begin 
-                    for (integer i = 0; i < 32; i++) begin
-                        checksum_payload_next[i] 
-                            = calc_checksum(checksum_payload_reg[i],
-                                beat_word(udp_rx_axis_if.tdata, udp_rx_axis_if.tkeep, i));
-                    end
+            if (udp_rx_axis_tvalid & udp_rx_axis_tready & udp_rx_axis_tlast) begin 
+                if (udp_rx_axis_tuser) begin
+                    recv_state_next = RECV_FAI;
+                end else begin 
                     recv_state_next = RECV_SUC;
-                end 
-                else begin 
-                    for (integer i = 0; i < 32 ; i++) begin
-                        checksum_payload_next[i] 
-                            = calc_checksum(checksum_payload_reg[i],
-                                beat_word(udp_rx_axis_if.tdata, 64'hffff_ffff_ffff_ffff, i));
-                    end
-                    recv_state_next = RECV_DAT;
                 end
             end
         end
-
+        
         default: begin 
-
+            recv_state_next = RECV_DES;
         end
-    endcase
+    endcase    
 end
 
-//-------------------------------------------------------------------------
-// 延迟线对齐:
-//   末拍在接口上(T) -> app_reg(T+1) -> 打包器输出(移位拍T+2/残留拍T+3)
-//   -> 5级延迟线 -> dly[4](T+7/T+8)
-//   校验和: RECV_SUC(T+1) -> stage1..stage6 -> checksum(T+7) -> v0(T+7) -> v1(T+8)
-//   帧尾是移位拍时在T+7读v0, 帧尾是残留拍时在T+8读v1, 判决与数据严格对齐
-//-------------------------------------------------------------------------
-localparam DLY_LENGTH = 5;
-axis_if app_reg();
-axis_if app();
-axis_if app_dly [DLY_LENGTH] ();
-logic [15:0] checksum_payload[0:31];
-logic [15:0] checksum;
-
-wire [15:0] checksum_final = calc_checksum(checksum_eth5_reg, checksum_payload[30]);
-
-// 校验和判决流水: v0与checksum同拍打入, v1延迟一拍
-logic cks_pass_v0 = 1'b0;
-logic cks_pass_v1 = 1'b0;
-// 校验和字段为0表示发送端未计算校验和(IPv4下合法), 视为通过
-logic cks_absent_reg = 1'b0;
-logic cks_absent_d1  = 1'b0;
-logic cks_absent_d2  = 1'b0;
-logic cks_absent_d3  = 1'b0;
-logic cks_absent_d4  = 1'b0;
-
-//-------------------------------------------------------------------------
-// 首部剔除打包器: 数据先打一拍(app_reg), 首部拍不产生输出, 只把高56字节
-// 暂存; 之后每拍把当前拍低8字节接在残留高56字节后面, 组成不带udp首部的
-// 纯载荷流; 帧尾残留字节用单独一拍补发(tlast落在真实帧尾上).
-//-------------------------------------------------------------------------
-typedef enum logic [1:0] {
-    PK_HEAD = 2'b01,   // 等待/处理首部拍
-    PK_BODY = 2'b10,   // 稳态: 每拍输出一次移位拼接结果
-    PK_TAIL = 2'b11    // 补发帧尾残留字节
-}pk_state_t;
-
-pk_state_t pk_state_next,pk_state_reg = PK_HEAD;
-
-logic [447:0] res_data_next,res_data_reg = 'b0;
-logic [55:0]  res_keep_next,res_keep_reg = 'b0;
-logic         res_user_next,res_user_reg = 1'b0;
-
-logic [511:0] app_tdata_next;
-logic [63:0]  app_tkeep_next;
-logic         app_tlast_next;
-logic         app_tuser_next;
-logic         app_tvalid_next;
-logic         app_isflush_next,app_isflush = 1'b0;
-logic         app_dly_isflush [0:DLY_LENGTH-1];
-
-always_comb begin
-    // 默认本拍不产生输出
-    app_tdata_next   = app.tdata;
-    app_tkeep_next   = app.tkeep;
-    app_tlast_next   = 1'b0;
-    app_tuser_next   = 1'b0;
-    app_tvalid_next  = 1'b0;
-    app_isflush_next = 1'b0;
-
-    pk_state_next = pk_state_reg;
-    res_data_next = res_data_reg;
-    res_keep_next = res_keep_reg;
-    res_user_next = res_user_reg;
-
-    case (pk_state_reg)
-        // 首部拍: 不产生输出, 暂存高56字节
-        PK_HEAD : begin
-            if (app_reg.tvalid) begin
-                res_data_next = app_reg.tdata[511:64];
-                res_keep_next = app_reg.tkeep[63:8];
-                res_user_next = app_reg.tuser;
-                pk_state_next = app_reg.tlast ? PK_TAIL : PK_BODY;
-            end
-        end
-
-        // 稳态: 低8字节接在前一拍残留的高56字节后面
-        PK_BODY : begin
-            if (app_reg.tvalid) begin
-                app_tdata_next  = {app_reg.tdata[63:0], res_data_reg};
-                app_tkeep_next  = {app_reg.tkeep[7:0],  res_keep_reg};
-                app_tvalid_next = 1'b1;
-                app_isflush_next= 1'b0;
-                res_data_next   = app_reg.tdata[511:64];
-                res_keep_next   = app_reg.tkeep[63:8];
-                res_user_next   = app_reg.tuser;
-                if (app_reg.tlast && !(|app_reg.tkeep[63:8])) begin
-                    // 本帧在当前拍内结束, tlast落在本拍
-                    app_tlast_next = 1'b1;
-                    app_tuser_next = app_reg.tuser;
-                    pk_state_next  = PK_HEAD;
-                end
-                else if (app_reg.tlast) begin
-                    // 残留字节在下一拍补发, tlast落在残留拍上
-                    app_tlast_next = 1'b0;
-                    app_tuser_next = 1'b0;
-                    pk_state_next  = PK_TAIL;
-                end
-                else begin
-                    app_tlast_next = 1'b0;
-                    app_tuser_next = 1'b0;
-                    pk_state_next  = PK_BODY;
-                end
-            end
-        end
-
-        // 帧尾残留拍: 只含前一拍的高位字节, keep给出真实帧尾
-        PK_TAIL : begin
-            app_tdata_next   = {64'b0, res_data_reg};
-            app_tkeep_next   = {8'b0,  res_keep_reg};
-            app_tlast_next   = 1'b1;
-            app_tuser_next   = res_user_reg;
-            app_tvalid_next  = |res_keep_reg;
-            app_isflush_next = 1'b1;
-            if (app_reg.tvalid) begin
-                // 下一帧的首部拍同一拍到达, 继续流水
-                res_data_next = app_reg.tdata[511:64];
-                res_keep_next = app_reg.tkeep[63:8];
-                res_user_next = app_reg.tuser;
-                pk_state_next = app_reg.tlast ? PK_TAIL : PK_BODY;
-            end
-            else begin
-                pk_state_next = PK_HEAD;
-            end
-        end
-
-        default: begin
-            pk_state_next = PK_HEAD;
-        end
-    endcase
-end
-
-always_ff @(posedge clk)begin 
-    if (rst) begin
+always_ff @(posedge clk or posedge rst) begin 
+    if (rst) begin 
         recv_state_reg <= RECV_DES;
-
+        for (int i = 0; i < 32; i++) begin
+            checksum_payload_reg[i] <= 'b0;
+            checksum_temp_load[i] <= 'b0;
+        end
         checksum_header0_reg <= 'b0;
         checksum_header1_reg <= 'b0;
         checksum_header2_reg <= 'b0;
@@ -362,88 +215,86 @@ always_ff @(posedge clk)begin
         checksum_eth4_reg <= 'b0;
         checksum_eth5_reg <= 'b0; 
 
-        app_reg.tdata <= 'b0;
-        app_reg.tkeep <= 'b0;
-        app_reg.tlast <= 'b0;
-        app_reg.tuser <= 'b0;
-        app_reg.tvalid<= 'b0;
-
-        app.tdata <= 'b0;
-        app.tkeep <= 'b0;
-        app.tlast <= 'b0;
-        app.tuser <= 'b0;
-        app.tvalid<= 'b0;
-        app_isflush <= 1'b0;
-
-        pk_state_reg <= PK_HEAD;
-        res_data_reg <= 'b0;
-        res_keep_reg <= 'b0;
-        res_user_reg <= 1'b0;
-
-        checksum <= 'b0;
-        cks_pass_v0 <= 1'b0;
-        cks_pass_v1 <= 1'b0;
-        cks_absent_reg <= 1'b0;
-        cks_absent_d1 <= 1'b0;
-        cks_absent_d2 <= 1'b0;
-        cks_absent_d3 <= 1'b0;
-        cks_absent_d4 <= 1'b0;
-
-        for (integer i = 0; i < 32 ; i++) begin
-            checksum_payload_reg[i] <= 'b0;
-            checksum_payload[i] <= 'b0;
-        end
+        checksum_final <= 'b0;
 
         recv_dst_port_reg <= 'b0;
         recv_src_port_reg <= 'b0;
         recv_length_reg   <= 'b0;
-        recv_checksum_reg <= 'b0;     
-    end
-    else begin 
+        recv_checksum_reg <= 'b0;
+        
+        app_rx_axis_reg0_tdata <= 'b0;
+        app_rx_axis_reg0_tkeep <= 'b0;
+        app_rx_axis_reg0_tlast <= 'b0;
+        app_rx_axis_reg0_tvalid<= 'b0;
+        app_rx_axis_reg0_tuser <= 'b0;
+        
+    end else begin 
         recv_state_reg <= recv_state_next;
-
+        
         checksum_header0_reg <= checksum_header0_next;
         checksum_header1_reg <= checksum_header1_next;
         checksum_header2_reg <= checksum_header2_next;
 
-        for (integer i = 0; i < 32 ; i++) begin
-            checksum_payload_reg[i] <= checksum_payload_next[i];
-        end        
-
         recv_dst_port_reg <= recv_dst_port;
         recv_src_port_reg <= recv_src_port;
         recv_length_reg   <= recv_length;
-        recv_checksum_reg <= recv_checksum;   
+        recv_checksum_reg <= recv_checksum;
+        
+        // Combine new data
+        // datapath_accept: 只有"端口匹配的数据报"的拍才进打包器.
+        // 被过滤帧(RECV_DRP)的拍必须排除, 否则会把别的端口的数据混进输出流.
+        if(datapath_accept)begin 
+            app_rx_axis_reg0_tdata <= udp_rx_axis_tdata;
+            app_rx_axis_reg0_tkeep <= udp_rx_axis_tkeep;
+            app_rx_axis_reg0_tlast <= udp_rx_axis_tlast;
+            app_rx_axis_reg0_tvalid<= 1'b1;
+            app_rx_axis_reg0_tuser <= udp_rx_axis_tuser;
+        end
+        // 新增: 打包器取走这一拍后清valid, 否则同一拍会被重复消费.
+        // 反压期间(没有新拍)reg0保持原数据, 打包器每拍只处理一次.
+        else if (app_rx_axis_reg0_tvalid & app_rx_axis_reg0_tready) begin 
+            app_rx_axis_reg0_tvalid <= 1'b0;
+        end
 
-        // 数据打一拍, 只让端口匹配的数据拍进入数据通路
-        app_reg.tdata <= udp_rx_axis_if.tdata;
-        app_reg.tkeep <= udp_rx_axis_if.tkeep;
-        app_reg.tlast <= udp_rx_axis_if.tlast;
-        app_reg.tuser <= udp_rx_axis_if.tuser;
-        app_reg.tvalid<= beat_accepted;
-
-        // 首部剔除后的纯载荷
-        app.tdata   <= app_tdata_next;
-        app.tkeep   <= app_tkeep_next;
-        app.tlast   <= app_tlast_next;
-        app.tuser   <= app_tuser_next;
-        app.tvalid  <= app_tvalid_next;
-        app_isflush <= app_isflush_next;
-
-        pk_state_reg <= pk_state_next;
-        res_data_reg <= res_data_next;
-        res_keep_reg <= res_keep_next;
-        res_user_reg <= res_user_next;
+        // Calcute checksum
+        if (udp_rx_axis_tvalid & udp_rx_axis_tready) begin
+            if (udp_rx_axis_tlast) begin
+                for (int i = 0; i < 32; i++) begin
+                    case ({udp_rx_axis_tkeep[2*i+1],udp_rx_axis_tkeep[2*i]})
+                        2'b11 : checksum_payload_reg[i] <= calc_checksum(
+                            {udp_rx_axis_tdata[i*16+:8],udp_rx_axis_tdata[(i*2+1)*8+:8]},checksum_payload_reg[i]); 
+                        
+                        2'b01 : begin 
+                            checksum_payload_reg[i] <= calc_checksum(
+                                {udp_rx_axis_tdata[i*16+:8],8'h00},checksum_payload_reg[i]); 
+                        end
+        
+                        2'b00 : begin 
+                            checksum_payload_reg[i] <= checksum_payload_reg[i];
+                        end
+                        default: begin 
+                            checksum_payload_reg[i] <= checksum_payload_reg[i];
+                        end
+                    endcase    
+                    checksum_temp_load[i] <= 'b0;               
+                end
+             end
+             else begin 
+                for (int i = 0; i < 32; i++) begin 
+                    checksum_temp_load[i] <= calc_checksum(
+                            {udp_rx_axis_tdata[i*16+:8],udp_rx_axis_tdata[(i*2+1)*8+:8]},checksum_temp_load[i]); 
+                end                    
+             end
+        end 
 
         //---------------------------------- stage1 ------------------------------//
-        if(recv_state_reg == RECV_SUC || recv_state_reg == RECV_FAI)begin 
+        if(recv_state_reg == RECV_SUC)begin 
             checksum_eth0_reg <= calc_checksum(checksum_header0_reg,checksum_header1_reg);
             checksum_eth1_reg <= checksum_header2_reg;
             for (integer i = 0; i < 16; i++) begin
                 checksum_payload[i] <= calc_checksum(checksum_payload_reg[2*i],checksum_payload_reg[2*i+1]);
-            end
+            end            
         end
-
         //---------------------------------- stage2 ------------------------------//
         checksum_eth2_reg <= calc_checksum(checksum_eth0_reg,checksum_eth1_reg);
         for (integer i = 16; i < 24 ; i++) begin
@@ -467,84 +318,265 @@ always_ff @(posedge clk)begin
         for (integer i = 30; i < 31 ; i++) begin
             checksum_payload[i] <= calc_checksum(checksum_payload[28],checksum_payload[29]);
         end  
-        //---------------------------------- stage6 ------------------------------//
-        checksum    <= checksum_final;
-        cks_pass_v0 <= (checksum_final == 16'hffff) || cks_absent_d4;
-        cks_pass_v1 <= cks_pass_v0;
 
-        // 校验和字段为0(未计算)标志, 与校验和流水同拍推进
-        if(recv_state_reg == RECV_SUC || recv_state_reg == RECV_FAI)begin 
-            cks_absent_reg <= (recv_checksum_reg == 16'h0000);
-        end
-        cks_absent_d1 <= cks_absent_reg;
-        cks_absent_d2 <= cks_absent_d1;
-        cks_absent_d3 <= cks_absent_d2;
-        cks_absent_d4 <= cks_absent_d3;
+        //---------------------------------- stage6 ------------------------------//
+        checksum_final <= ~calc_checksum(checksum_eth5_reg,checksum_payload[30]);
     end
 end
 
+//-------------------------------------------------------------------------
+// 2. 
+// 首部剔除打包器: 数据先打一拍(app_reg), 首部拍不产生输出, 只把高56字节
+// 暂存; 之后每拍把当前拍低8字节接在残留高56字节后面, 组成不带udp首部的
+// 纯载荷流; 帧尾残留字节用单独一拍补发(tlast落在真实帧尾上).
+//-------------------------------------------------------------------------
+typedef enum logic [1:0] {
+    PK_HEAD = 2'b01,   // 等待/处理首部拍
+    PK_BODY = 2'b10,   // 稳态: 每拍输出一次移位拼接结果
+    PK_TAIL = 2'b11    // 补发帧尾残留字节
+}pk_state_t;
 
-genvar gi;
-generate
-    for (gi = 0; gi < DLY_LENGTH ; gi = gi + 1) begin:delay_line
-        if (gi == 0) begin : g_first
-            // 首级直接采样打包器输出, 避免对 app_dly[-1] 的越界索引
-            always @(posedge clk) begin
-                if (rst) begin
-                    app_dly[0].tdata  <=  0;
-                    app_dly[0].tkeep  <=  0;
-                    app_dly[0].tlast  <=  0;
-                    app_dly[0].tuser  <=  0;
-                    app_dly[0].tvalid <=  0;
-                    app_dly_isflush[0] <= 0;
+pk_state_t pk_state_next,pk_state_reg = PK_HEAD;
+
+logic [447:0] res_data_next,res_data_reg = 'b0;
+logic [55:0]  res_keep_next,res_keep_reg = 'b0;
+logic         res_user_next,res_user_reg = 1'b0;
+
+always_comb begin 
+    res_data_next = res_data_reg;
+    res_keep_next = res_keep_reg;
+    res_user_next = res_user_reg;
+    
+    pk_state_next = pk_state_reg;
+    
+    app_rx_axis_reg1_tdata = 'b0;
+    app_rx_axis_reg1_tkeep = 'b0;
+    app_rx_axis_reg1_tlast = 'b0;
+    app_rx_axis_reg1_tvalid= 'b0;
+    app_rx_axis_reg1_tuser = 'b0;
+    
+    case(pk_state_reg)
+        PK_HEAD : begin 
+            if (app_rx_axis_reg0_tvalid & app_rx_axis_reg0_tready) begin 
+                res_data_next = app_rx_axis_reg0_tdata[511:64];
+                res_keep_next = app_rx_axis_reg0_tkeep[63:8];
+                res_user_next = app_rx_axis_reg0_tuser;
+                pk_state_next = app_rx_axis_reg0_tlast ? PK_TAIL : PK_BODY;           
+            end
+        end
+        
+        PK_BODY : begin 
+            if (app_rx_axis_reg0_tvalid & app_rx_axis_reg0_tready) begin  
+                app_rx_axis_reg1_tdata = {app_rx_axis_reg0_tdata[63:0],res_data_reg};
+                app_rx_axis_reg1_tkeep = {app_rx_axis_reg0_tkeep[7:0],res_keep_reg};
+                app_rx_axis_reg1_tvalid= 1'b1;
+                
+                // 每拍都要把当前拍的高56字节存成新的残留,
+                // 否则第3拍之后残留一直是第一拍的
+                res_data_next = app_rx_axis_reg0_tdata[511:64];
+                res_keep_next = app_rx_axis_reg0_tkeep[63:8];
+                res_user_next = app_rx_axis_reg0_tuser;
+                
+                if(app_rx_axis_reg0_tlast)begin 
+                    if(~|app_rx_axis_reg0_tkeep[63:8])begin 
+                        app_rx_axis_reg1_tlast = 1'b1;
+                        app_rx_axis_reg1_tuser = 1'b1;
+                        pk_state_next = PK_HEAD;
+                    end
+                    else begin 
+                        app_rx_axis_reg1_tlast = 1'b0;
+                        app_rx_axis_reg1_tuser = 1'b0;
+                        pk_state_next = PK_TAIL;                    
+                    end
                 end
-                else begin
-                    app_dly[0].tdata   <= app.tdata;
-                    app_dly[0].tkeep   <= app.tkeep;
-                    app_dly[0].tlast   <= app.tlast;
-                    app_dly[0].tuser   <= app.tuser;
-                    app_dly[0].tvalid  <= app.tvalid;
-                    app_dly_isflush[0] <= app_isflush;
+                else begin 
+                    app_rx_axis_reg1_tlast = 1'b0;
+                    app_rx_axis_reg1_tuser = 1'b0;  
+                    pk_state_next = PK_BODY;            
                 end
             end
         end
-        else begin : g_rest
-            always @(posedge clk) begin
-                if (rst) begin
-                    app_dly[gi].tdata  <=  0;
-                    app_dly[gi].tkeep  <=  0;
-                    app_dly[gi].tlast  <=  0;
-                    app_dly[gi].tuser  <=  0;
-                    app_dly[gi].tvalid <=  0;
-                    app_dly_isflush[gi] <= 0;
-                end
-                else begin
-                    app_dly[gi].tdata   <= app_dly[gi-1].tdata;
-                    app_dly[gi].tkeep   <= app_dly[gi-1].tkeep;
-                    app_dly[gi].tlast   <= app_dly[gi-1].tlast;
-                    app_dly[gi].tuser   <= app_dly[gi-1].tuser;
-                    app_dly[gi].tvalid  <= app_dly[gi-1].tvalid;
-                    app_dly_isflush[gi] <= app_dly_isflush[gi-1];
-                end
-            end
+        
+        PK_TAIL : begin 
+            // 补发的是上一拍暂存的残留字节(res_*), 不能读 reg0:
+            // reg0 此时已经是下一拍的数据(背靠背帧时甚至是下一帧的首拍)
+            app_rx_axis_reg1_tdata = {64'h0 , res_data_reg};
+            app_rx_axis_reg1_tkeep = {8'h0  , res_keep_reg};
+            app_rx_axis_reg1_tlast = 1'b1;
+            app_rx_axis_reg1_tuser = res_user_reg; 
+            app_rx_axis_reg1_tvalid= |res_keep_reg;
+            pk_state_next = PK_HEAD;
         end
+    endcase    
+end
+
+always_ff @(posedge clk or posedge rst) begin 
+    if (rst) begin 
+        pk_state_reg <= PK_HEAD;
+        res_data_reg <= 'b0;
+        res_keep_reg <= 'b0;
+        res_user_reg <= 1'b0;
+    end else begin 
+        pk_state_reg <= pk_state_next;
+        res_data_reg <= res_data_next;
+        res_keep_reg <= res_keep_next;
+        res_user_reg <= res_user_next;
     end
+end
+
+//-------------------------------------------------------------------------
+// 3.
+//  输出侧延迟线: 纯载荷经延迟线延迟到校验和算完, 在帧尾拍决定tuser
+//-------------------------------------------------------------------------
+
+localparam DLY_LENGTH = 5;
+
+reg [511:0]  dly_data[0:DLY_LENGTH-1];
+reg [63:0]   dly_keep[0:DLY_LENGTH-1];
+reg [DLY_LENGTH-1:0] dly_last;
+reg [DLY_LENGTH-1:0] dly_user;
+reg [DLY_LENGTH-1:0] dly_valid;
+
+generate
+    for (genvar i = 0; i < DLY_LENGTH; i++) begin : dly_gen
+        always_ff @(posedge clk) begin 
+            if (rst) begin 
+                dly_data[i] <= 'b0;
+                dly_keep[i] <= 'b0;
+                dly_last[i] <= 1'b0;
+                dly_user[i] <= 1'b0;
+                dly_valid[i]<= 1'b0;
+            end else begin 
+                if (i == 0) begin 
+                    dly_data[i] <= app_rx_axis_reg1_tdata;
+                    dly_keep[i] <= app_rx_axis_reg1_tkeep;
+                    dly_last[i] <= app_rx_axis_reg1_tlast;
+                    dly_valid[i]<= app_rx_axis_reg1_tvalid;
+                end else begin 
+                    dly_data[i] <= dly_data[i-1];
+                    dly_keep[i] <= dly_keep[i-1];
+                    dly_last[i] <= dly_last[i-1];
+                    dly_valid[i]<= dly_valid[i-1];
+                end
+
+                if (i == 0) begin
+                    dly_user[i] <= app_rx_axis_reg1_tuser;
+                end 
+                else if (i == DLY_LENGTH - 1) begin
+                    if (~|checksum_final) begin
+                        dly_user[i] <= dly_user[i-1];
+                    end
+                    else begin 
+                        if (dly_last[DLY_LENGTH-2]) begin
+                            dly_user[i] <= 1'b1;
+                        end
+                        else begin 
+                            dly_user[i] <= 1'b0;
+                        end
+                    end
+                end
+                else begin 
+                    dly_user[i] <= dly_user[i-1];
+                end
+            end
+        end
+    end    
 endgenerate
 
-// 帧尾是移位拍时判决在v0, 帧尾是残留拍时晚一拍、判决在v1
-wire cks_pass_aligned = app_dly_isflush[DLY_LENGTH-1] ? cks_pass_v1 : cks_pass_v0;
+//-------------------------------------------------------------------------
+// 4.
+//  加入fifo实现反压输出
+//-------------------------------------------------------------------------
 
-// 输出侧无反压: 延迟线结果直接呈现, 不采样app侧tready,
-// 下游必须在tvalid有效的那一拍取走数据
-assign app_rx_axis_if.tdata  = app_dly[DLY_LENGTH-1].tdata;
-assign app_rx_axis_if.tkeep  = app_dly[DLY_LENGTH-1].tkeep;
-assign app_rx_axis_if.tlast  = app_dly[DLY_LENGTH-1].tlast;
-assign app_rx_axis_if.tvalid = app_dly[DLY_LENGTH-1].tvalid;
-// 校验和错误或ip层帧错误在帧尾拍拉高tuser
-assign app_rx_axis_if.tuser  = app_dly[DLY_LENGTH-1].tuser
-                               | (app_dly[DLY_LENGTH-1].tvalid
-                                  && app_dly[DLY_LENGTH-1].tlast
-                                  && !cks_pass_aligned);
+localparam  OUTPUT_FIFO_ADDR_WIDTH = 8;
+
+reg [511:0] app_tx_axis_tdata_reg;
+reg [63:0]  app_tx_axis_tkeep_reg;
+reg        app_tx_axis_tlast_reg;
+reg        app_tx_axis_tvalid_reg;
+
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+reg [511:0] out_fifo_wdata[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+reg [63:0]  out_fifo_wstrb[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+(* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
+reg out_fifo_eop[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
+
+reg [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_wr_ptr_reg = 0;
+reg [OUTPUT_FIFO_ADDR_WIDTH+1-1:0] out_fifo_rd_ptr_reg = 0;
+
+wire out_fifo_full = out_fifo_wr_ptr_reg == (out_fifo_rd_ptr_reg ^ {1'b1, {OUTPUT_FIFO_ADDR_WIDTH{1'b0}}});
+wire out_fifo_empty = out_fifo_wr_ptr_reg == out_fifo_rd_ptr_reg;
+
+// assign ip_tx_axis_tready_init = !out_fifo_full;
+
+
+always @(posedge clk) begin
+    app_tx_axis_tvalid_reg <= app_tx_axis_tvalid_reg && !app_rx_axis_tready;
+
+    if (!out_fifo_full && dly_valid[DLY_LENGTH-1]) begin
+        out_fifo_wdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= dly_data[DLY_LENGTH-1];
+        out_fifo_wstrb[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= dly_keep[DLY_LENGTH-1];
+        out_fifo_eop[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= dly_last[DLY_LENGTH-1];
+
+        out_fifo_wr_ptr_reg <= out_fifo_wr_ptr_reg + 1;
+    end
+
+    if (!out_fifo_empty && (!app_tx_axis_tvalid_reg || app_rx_axis_tready)) begin
+        app_tx_axis_tdata_reg <= out_fifo_wdata[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
+        app_tx_axis_tkeep_reg <= out_fifo_wstrb[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
+        app_tx_axis_tlast_reg <= out_fifo_eop[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
+        app_tx_axis_tvalid_reg <= 1'b1;
+        out_fifo_rd_ptr_reg <= out_fifo_rd_ptr_reg + 1;
+    end
+
+    if (rst) begin
+        out_fifo_wr_ptr_reg <= 0;
+        out_fifo_rd_ptr_reg <= 0;
+        app_tx_axis_tvalid_reg <= 1'b0;
+    end
+end
+
+//-------------------------------------------------------------------------
+// 5. 输入侧反压
+//
+//   udp_rx_axis_tready = ~in_stall & reg0_ready
+//
+//   in_stall   : 输出FIFO占用达到 DEPTH-MARGIN. 流水(reg0/打包器/延迟线)里
+//                还有几拍在途, 必须在FIFO还留出余量时就停止接收, 否则溢出.
+//   reg0_ready : 打包器在 PK_TAIL(补发帧尾残留拍)那一拍不消费reg0,
+//                这一拍不能收新拍, 否则该拍会被处理两次.
+//
+//   反压只掐输入, 不冻结流水: 状态机/校验和/打包器都以 tvalid&tready 推进,
+//   输入一停它们自然停; 流水里的拍继续往FIFO排空, 不改变数据与判决的相对时序.
+//-------------------------------------------------------------------------
+localparam integer FIFO_DEPTH = 2**OUTPUT_FIFO_ADDR_WIDTH;
+// 在途拍余量: reg0(1) + 打包器输出(1) + 延迟线(5), 再加几拍富余
+localparam integer IN_FLIGHT_MARGIN = 16;
+
+wire [OUTPUT_FIFO_ADDR_WIDTH:0] out_fifo_used = out_fifo_wr_ptr_reg - out_fifo_rd_ptr_reg;
+wire out_fifo_almost_full = (out_fifo_used >= (FIFO_DEPTH - IN_FLIGHT_MARGIN));
+
+wire in_stall   = out_fifo_almost_full;
+wire pk_consume = (pk_state_reg != PK_TAIL);
+wire reg0_ready = (~app_rx_axis_reg0_tvalid) | pk_consume;
+
+
+// 端口匹配判定(与状态机内部的比较一致), 只用于把被过滤帧挡在打包器之外
+wire hdr_slot = (recv_state_reg == RECV_DES) || (recv_state_reg == RECV_SUC)
+             || (recv_state_reg == RECV_FAI);
+wire hdr_ports_match = ({udp_rx_axis_tdata[23:16],udp_rx_axis_tdata[31:24]} == local_udp_port)
+                    && ({udp_rx_axis_tdata[7:0]  ,udp_rx_axis_tdata[15:8] } == dst_udp_port);
+assign datapath_accept = (udp_rx_axis_tvalid & udp_rx_axis_tready)
+                    && ((hdr_slot & hdr_ports_match) | (recv_state_reg == RECV_DAT));
+
+assign app_rx_axis_reg0_tready = pk_consume;
+assign udp_rx_axis_tready   = ~in_stall & reg0_ready & ~rst;
+
+assign app_rx_axis_tdata  = app_tx_axis_tdata_reg;
+assign app_rx_axis_tkeep  = app_tx_axis_tkeep_reg;
+assign app_rx_axis_tvalid = app_tx_axis_tvalid_reg;
+assign app_rx_axis_tlast  = app_tx_axis_tlast_reg;
 
 endmodule
 

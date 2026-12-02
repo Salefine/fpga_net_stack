@@ -354,6 +354,8 @@ foreach f {
     rtl/icmp/icmp_tx.v
     rtl/icmp/icmp_layer.v
     rtl/udp_stack_top.v
+    rtl/fpga_udp_100g.sv
+    rtl/define.svh
     rtl/phy/eth_phy_10g_tx_if.v
     rtl/phy/sync_reset.v
     rtl/mac/mac_ctrl_tx.v
@@ -369,6 +371,9 @@ foreach f {
     rtl/arp/arp_layer.v
     rtl/ip/ip_tx.v
     rtl/ip/ip_layer.v
+    rtl/ip/ip_layer_100g.sv
+    rtl/ip/ip_rx_100g.sv
+    rtl/ip/ip_tx_100g.sv
     rtl/phy/xgmii_baser_dec_64.v
     rtl/ip/ip_rx.v
     rtl/arbiter.v
@@ -380,6 +385,9 @@ foreach f {
     rtl/udp/udp_tx.v
     rtl/udp/udp_layer.v
     rtl/udp/udp_rx.v
+    rtl/udp/udp_layer_100g.sv
+    rtl/udp/udp_rx_100g.sv
+    rtl/udp/udp_tx_100g.sv
     rtl/mac/ptp_clock_cdc.v
     rtl/phy/eth_phy_10g_rx_frame_sync.v
     rtl/mac/axis_xgmii_rx_32.v
@@ -403,6 +411,11 @@ foreach f {
     lappend rtl_files [file join $repo_root $f]
 }
 add_files -norecurse $rtl_files
+
+# define.svh holds the axis_if/axi_full_if/axi_lite_if interface definitions
+# used by fpga_udp_100g and the board level fpga.sv
+set_property include_dirs [list [file join $repo_root rtl]] [current_fileset]
+
 update_compile_order -fileset sources_1
 
 # ---- Board-level RTL (example/BOARD/rtl/) -----------------------------------
@@ -539,6 +552,7 @@ if {$xdc_file ne ""} {
 set_property SOURCE_SET sources_1 [get_filesets sim_1]
 set tb_dir [file join $repo_root tb]
 add_files -fileset sim_1 -norecurse [list \
+    [file join $tb_dir tb_fpga_udp_100g.sv] \
     [file join $tb_dir tb_icmp_reply.sv] \
     [file join $tb_dir tb_udp_stack_top.sv] \
     [file join $tb_dir tb_eth_axis_tx.sv] \

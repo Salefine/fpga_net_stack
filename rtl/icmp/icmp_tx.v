@@ -142,7 +142,11 @@ endfunction
  * reply correct as well: the sum over the reply message is 0xffff, too
  * (request 0x18ed -> reply 0x20ed).
  *********************************************************************/
-wire    [15:0]  icmp_req_checksum    =   {icmp_tx_fifo_dout[31:24], icmp_tx_fifo_dout[39:32]};
+// type/code/checksum occupy data bytes 0..3, i.e. the word at the start of the
+// payload field: the offset must be relative to the tkeep field width, not to
+// the 8 bit tkeep of a 64 bit datapath
+wire    [15:0]  icmp_req_checksum    =   {icmp_tx_fifo_dout[ICMP_TX_TKEEP_WIDTH + 23 : ICMP_TX_TKEEP_WIDTH + 16],
+                                          icmp_tx_fifo_dout[ICMP_TX_TKEEP_WIDTH + 31 : ICMP_TX_TKEEP_WIDTH + 24]};
 wire    [15:0]  icmp_reply_checksum  =   checksum_gen(icmp_req_checksum, 16'h0800);
 
 always @(posedge tx_axis_aclk) begin

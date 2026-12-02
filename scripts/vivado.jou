@@ -1,0 +1,24 @@
+#-----------------------------------------------------------
+# Vivado v2026.1 (64-bit)
+# SW Build 6511674 on Tue Jun 16 11:02:23 MDT 2026
+# IP Build 6504888 on Tue Jun 09 09:05:25 MDT 2026
+# SharedData Build 6501428 on Mon Jun 08 17:34:18 MDT 2026
+# Start of session at: Wed Dec  2 09:49:05 2026
+# Process ID         : 28008
+# Current directory  : F:/AMD_Ultrascale_Flow/fpga_net_stack/scripts
+# Command line       : vivado.exe -mode batch -source C:\Users\zhi\AppData\Local\Temp\fpga_build_xcvu5p_17987.tcl -tclargs F:\AMD_Ultrascale_Flow\fpga_net_stack\example\xcvu5p\fpga xcvu5p-flvb2104-2-i GTY-10GBASE-R Quad_X1Y5
+# Log file           : F:/AMD_Ultrascale_Flow/fpga_net_stack/scripts/vivado.log
+# Journal file       : F:/AMD_Ultrascale_Flow/fpga_net_stack/scripts\vivado.jou
+# Running On         : weslie
+# Platform           : Windows 11
+# Operating System   : 26300
+# Processor Detail   : 13th Gen Intel(R) Core(TM) i9-13900HX
+# CPU Frequency      : 2419 MHz
+# CPU Physical cores : 24
+# CPU Logical cores  : 32
+# Host memory        : 34074 MB
+# Swap memory        : 15032 MB
+# Total Virtual      : 49106 MB
+# Available Virtual  : 30512 MB
+#-----------------------------------------------------------
+source {C:\Users\zhi\AppData\Local\Temp\fpga_build_xcvu5p_17987.tcl}

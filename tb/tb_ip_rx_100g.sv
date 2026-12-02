@@ -49,8 +49,19 @@ ip_rx_100g dut (
     .ip_type          (),
     .clk              (clk),
     .rst              (rst),
-    .ip_rx_axis       (ip_rx_if),
-    .udp_rx_axis      (udp_rx_if)
+    .ip_rx_axis_tdata (ip_rx_if.tdata),
+    .ip_rx_axis_tkeep (ip_rx_if.tkeep),
+    .ip_rx_axis_tvalid (ip_rx_if.tvalid),
+    .ip_rx_axis_tlast (ip_rx_if.tlast),
+    .ip_rx_axis_tuser (ip_rx_if.tuser),
+    .ip_rx_axis_tready (ip_rx_if.tready),
+
+    .udp_rx_axis_tdata (udp_rx_if.tdata),
+    .udp_rx_axis_tkeep (udp_rx_if.tkeep),
+    .udp_rx_axis_tvalid (udp_rx_if.tvalid),
+    .udp_rx_axis_tlast (udp_rx_if.tlast),
+    .udp_rx_axis_tuser (udp_rx_if.tuser),
+    .udp_rx_axis_tready (udp_rx_if.tready)
 );
 
 //-----------------------------------------------------------------------------

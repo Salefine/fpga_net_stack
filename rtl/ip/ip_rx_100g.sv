@@ -50,14 +50,24 @@ module ip_rx_100g(
     output  logic[15:0]  ip_payload_len  ,
     output  logic[15:0]  ip_type,
 
-    input  logic clk,
-    input  logic rst,  
+    input  wire  clk,
+    input  wire  rst,  
 	
-    /* ip rx axis interface (ip packets from the ethernet layer) */			
-    axis_if.slave ip_rx_axis,
+    /* ip packets from the ethernet layer (standard axi4-stream) */
+    input  wire  [511:0] ip_rx_axis_tdata,
+    input  wire  [63:0] ip_rx_axis_tkeep,
+    input  wire        ip_rx_axis_tvalid,
+    input  wire        ip_rx_axis_tlast,
+    input  wire        ip_rx_axis_tuser,
+    output wire        ip_rx_axis_tready,
 
-    /* rx axis interface to the udp layer (ip payload only) */			
-    axis_if.master udp_rx_axis
+    /* ip payload to the transport layer (standard axi4-stream) */
+    output wire  [511:0] udp_rx_axis_tdata,
+    output wire  [63:0] udp_rx_axis_tkeep,
+    output wire        udp_rx_axis_tvalid,
+    output wire        udp_rx_axis_tlast,
+    output wire        udp_rx_axis_tuser,
+    input  wire        udp_rx_axis_tready
 );
 
 typedef enum logic[5:0]{
@@ -101,7 +111,7 @@ logic [63:0]  ip_rx_axis_tkeep_init;
 logic         ip_rx_axis_tlast_init;
 logic         ip_rx_axis_tuser_init;
 logic         ip_rx_axis_tvalid_init;
-logic         ip_rx_axis_tready;
+logic         ip_rx_axis_tready_i;
 
 // registered output (one beat of elasticity in front of the consumer)
 logic [511:0] ip_rx_axis_tdata_reg;
@@ -115,7 +125,7 @@ assign recv_src_ip_addr = recv_src_ip_addr_reg;
 assign ip_type          = ip_type_reg;
 assign ip_payload_len   = ip_payload_len_reg;
 
-assign ip_rx_axis.tready = ip_rx_axis_tready;
+assign ip_rx_axis_tready = ip_rx_axis_tready_i;
 
 //-----------------------------------------------------------------
 // helpers
@@ -165,25 +175,25 @@ endfunction
 //-----------------------------------------------------------------
 // IPv4 header fields, all taken from lane 0..19 of the first beat
 //-----------------------------------------------------------------
-wire [15:0] hdr_word0 = {ip_rx_axis.tdata[7:0],   ip_rx_axis.tdata[15:8]};   // version/IHL, TOS
-wire [15:0] hdr_word1 = {ip_rx_axis.tdata[23:16], ip_rx_axis.tdata[31:24]};  // total length
-wire [15:0] hdr_word2 = {ip_rx_axis.tdata[39:32], ip_rx_axis.tdata[47:40]};  // identification
-wire [15:0] hdr_word3 = {ip_rx_axis.tdata[55:48], ip_rx_axis.tdata[63:56]};  // flags/fragment
-wire [15:0] hdr_word4 = {ip_rx_axis.tdata[71:64], ip_rx_axis.tdata[79:72]};  // ttl, protocol
-wire [15:0] hdr_word5 = {ip_rx_axis.tdata[87:80], ip_rx_axis.tdata[95:88]};  // header checksum
-wire [15:0] hdr_word6 = {ip_rx_axis.tdata[103:96],  ip_rx_axis.tdata[111:104]};
-wire [15:0] hdr_word7 = {ip_rx_axis.tdata[119:112], ip_rx_axis.tdata[127:120]};
-wire [15:0] hdr_word8 = {ip_rx_axis.tdata[135:128], ip_rx_axis.tdata[143:136]};
-wire [15:0] hdr_word9 = {ip_rx_axis.tdata[151:144], ip_rx_axis.tdata[159:152]};
+wire [15:0] hdr_word0 = {ip_rx_axis_tdata[7:0],   ip_rx_axis_tdata[15:8]};   // version/IHL, TOS
+wire [15:0] hdr_word1 = {ip_rx_axis_tdata[23:16], ip_rx_axis_tdata[31:24]};  // total length
+wire [15:0] hdr_word2 = {ip_rx_axis_tdata[39:32], ip_rx_axis_tdata[47:40]};  // identification
+wire [15:0] hdr_word3 = {ip_rx_axis_tdata[55:48], ip_rx_axis_tdata[63:56]};  // flags/fragment
+wire [15:0] hdr_word4 = {ip_rx_axis_tdata[71:64], ip_rx_axis_tdata[79:72]};  // ttl, protocol
+wire [15:0] hdr_word5 = {ip_rx_axis_tdata[87:80], ip_rx_axis_tdata[95:88]};  // header checksum
+wire [15:0] hdr_word6 = {ip_rx_axis_tdata[103:96],  ip_rx_axis_tdata[111:104]};
+wire [15:0] hdr_word7 = {ip_rx_axis_tdata[119:112], ip_rx_axis_tdata[127:120]};
+wire [15:0] hdr_word8 = {ip_rx_axis_tdata[135:128], ip_rx_axis_tdata[143:136]};
+wire [15:0] hdr_word9 = {ip_rx_axis_tdata[151:144], ip_rx_axis_tdata[159:152]};
 
-wire [3:0]  ip_ihl              = ip_rx_axis.tdata[3:0];
+wire [3:0]  ip_ihl              = ip_rx_axis_tdata[3:0];
 wire [15:0] ip_total_length     = hdr_word1;
 wire [15:0] ip_payload_len_calc = ip_total_length - {10'h000, ip_ihl, 2'b00};  // total_length - IHL*4
-wire [31:0] ip_src_ip_calc      = {ip_rx_axis.tdata[103:96],  ip_rx_axis.tdata[111:104],
-                                   ip_rx_axis.tdata[119:112], ip_rx_axis.tdata[127:120]};
-wire [31:0] ip_dst_ip_calc      = {ip_rx_axis.tdata[135:128], ip_rx_axis.tdata[143:136],
-                                   ip_rx_axis.tdata[151:144], ip_rx_axis.tdata[159:152]};
-wire [7:0]  ip_proto_calc       = ip_rx_axis.tdata[79:72];
+wire [31:0] ip_src_ip_calc      = {ip_rx_axis_tdata[103:96],  ip_rx_axis_tdata[111:104],
+                                   ip_rx_axis_tdata[119:112], ip_rx_axis_tdata[127:120]};
+wire [31:0] ip_dst_ip_calc      = {ip_rx_axis_tdata[135:128], ip_rx_axis_tdata[143:136],
+                                   ip_rx_axis_tdata[151:144], ip_rx_axis_tdata[159:152]};
+wire [7:0]  ip_proto_calc       = ip_rx_axis_tdata[79:72];
 
 // the ten header words must sum to 0xffff for a valid IPv4 header
 wire [15:0] cks_s01    = checksum_gen(hdr_word0, hdr_word1);
@@ -214,7 +224,7 @@ always_comb begin
     ip_rx_eop_tdata_next  = ip_rx_eop_tdata_reg;
     ip_rx_eop_tkeep_next  = ip_rx_eop_tkeep_reg;
 
-    ip_rx_axis_tready = 1'b0;
+    ip_rx_axis_tready_i = 1'b0;
 
     ip_rx_axis_tdata_init  = 512'd0;
     ip_rx_axis_tkeep_init  = 64'd0;
@@ -229,15 +239,15 @@ always_comb begin
         // out completely, keeping ip_type / address outputs stable.
         //---------------------------------------------------------
         RECV_IP_HEADER : begin 
-            ip_rx_axis_tready = out_fifo_empty && !ip_rx_axis_tvalid_reg;
-            if(ip_rx_axis.tvalid & ip_rx_axis_tready)begin 
+            ip_rx_axis_tready_i = out_fifo_empty && !ip_rx_axis_tvalid_reg;
+            if(ip_rx_axis_tvalid & ip_rx_axis_tready_i)begin 
                 recv_src_ip_addr_next = ip_src_ip_calc;
                 recv_dst_ip_addr_next = ip_dst_ip_calc;
                 ip_type_next          = {8'h00, ip_proto_calc};
                 ip_payload_len_next   = ip_payload_len_calc;
                 ip_cks_ok_next        = (ip_cks_sum == 16'hffff);
 
-                if(ip_rx_axis.tkeep[19:0] != 20'hf_ffff)begin 
+                if(ip_rx_axis_tkeep[19:0] != 20'hf_ffff)begin 
                     // frame does not even carry a complete 20 byte header
                     recv_ip_next = RECV_IP_DROP;
                 end
@@ -250,19 +260,19 @@ always_comb begin
                 else begin 
                     // emit the 44 payload bytes that follow the header
                     ip_rx_axis_tvalid_init       = 1'b1;
-                    ip_rx_axis_tkeep_init[43:0]  = ip_rx_axis.tkeep[63:20]
+                    ip_rx_axis_tkeep_init[43:0]  = ip_rx_axis_tkeep[63:20]
                                                  & hdr_beat_keep[43:0];
-                    ip_rx_axis_tdata_init[351:0] = ip_rx_axis.tdata[511:160];
+                    ip_rx_axis_tdata_init[351:0] = ip_rx_axis_tdata[511:160];
                     ip_rx_axis_tdata_init        = tkeep_mask(ip_rx_axis_tdata_init,
                                                               ip_rx_axis_tkeep_init);
 
                     if(ip_payload_len_calc <= 16'd44)begin 
                         // the whole payload fits in this beat
                         ip_payload_rem_next = 16'd0;
-                        if(ip_rx_axis.tlast)begin 
+                        if(ip_rx_axis_tlast)begin 
                             ip_rx_axis_tlast_init = 1'b1;
                             ip_rx_axis_tuser_init = (ip_cks_sum == 16'hffff &&
-                                                     ~ip_rx_axis.tuser) ? 1'b0 : 1'b1;
+                                                     ~ip_rx_axis_tuser) ? 1'b0 : 1'b1;
                             recv_ip_next = RECV_IP_HEADER;
                         end
                         else begin 
@@ -279,7 +289,7 @@ always_comb begin
                         ip_payload_rem_next = ip_payload_len_calc - 16'd44;
                         recv_ip_next = RECV_IP_PAYLOAD;
 
-                        if(ip_rx_axis.tlast)begin 
+                        if(ip_rx_axis_tlast)begin 
                             // frame ended before total_length was reached
                             ip_rx_axis_tlast_init = 1'b1;
                             ip_rx_axis_tuser_init = 1'b1;
@@ -295,20 +305,20 @@ always_comb begin
         // to be cut at the IP payload length and zero padded
         //---------------------------------------------------------
         RECV_IP_PAYLOAD : begin 
-            ip_rx_axis_tready = ~out_fifo_full;
-            if(ip_rx_axis.tvalid & ip_rx_axis_tready)begin 
-                ip_rx_axis_tkeep_init  = ip_rx_axis.tkeep & payload_keep(ip_payload_rem_reg);
-                ip_rx_axis_tdata_init  = tkeep_mask(ip_rx_axis.tdata, ip_rx_axis_tkeep_init);
+            ip_rx_axis_tready_i = ~out_fifo_full;
+            if(ip_rx_axis_tvalid & ip_rx_axis_tready_i)begin 
+                ip_rx_axis_tkeep_init  = ip_rx_axis_tkeep & payload_keep(ip_payload_rem_reg);
+                ip_rx_axis_tdata_init  = tkeep_mask(ip_rx_axis_tdata, ip_rx_axis_tkeep_init);
                 ip_rx_axis_tvalid_init = 1'b1;
 
                 if(ip_payload_rem_reg <= 16'd64)begin 
                     // the IP payload ends inside this beat
                     ip_payload_rem_next = 16'd0;
-                    if(ip_rx_axis.tlast)begin 
+                    if(ip_rx_axis_tlast)begin 
                         // ...and so does the frame: no padding to drop
                         ip_rx_axis_tlast_init = 1'b1;
                         ip_rx_axis_tuser_init = (ip_cks_ok_reg &&
-                                                 ~ip_rx_axis.tuser) ? 1'b0 : 1'b1;
+                                                 ~ip_rx_axis_tuser) ? 1'b0 : 1'b1;
                         recv_ip_next = RECV_IP_HEADER;
                     end
                     else begin 
@@ -322,7 +332,7 @@ always_comb begin
                 end
                 else begin 
                     ip_payload_rem_next = ip_payload_rem_reg - 16'd64;
-                    if(ip_rx_axis.tlast)begin 
+                    if(ip_rx_axis_tlast)begin 
                         // truncated frame: terminate with an error
                         ip_rx_axis_tlast_init = 1'b1;
                         ip_rx_axis_tuser_init = 1'b1;
@@ -343,15 +353,15 @@ always_comb begin
         // error on the padding tail still sets tuser
         //---------------------------------------------------------
         RECV_IP_TRIM : begin 
-            ip_rx_axis_tready = ~out_fifo_full;
-            if(ip_rx_axis.tvalid & ip_rx_axis_tready)begin 
-                if(ip_rx_axis.tlast)begin 
+            ip_rx_axis_tready_i = ~out_fifo_full;
+            if(ip_rx_axis_tvalid & ip_rx_axis_tready_i)begin 
+                if(ip_rx_axis_tlast)begin 
                     ip_rx_axis_tdata_init  = ip_rx_eop_tdata_reg;
                     ip_rx_axis_tkeep_init  = ip_rx_eop_tkeep_reg;
                     ip_rx_axis_tvalid_init = 1'b1;
                     ip_rx_axis_tlast_init  = 1'b1;
                     ip_rx_axis_tuser_init  = (ip_cks_ok_reg &&
-                                              ~ip_rx_axis.tuser) ? 1'b0 : 1'b1;
+                                              ~ip_rx_axis_tuser) ? 1'b0 : 1'b1;
                     recv_ip_next = RECV_IP_HEADER;
                 end else begin 
                     recv_ip_next = RECV_IP_TRIM;
@@ -364,9 +374,9 @@ always_comb begin
         // writing anything to the output FIFO
         //---------------------------------------------------------
         RECV_IP_DROP : begin 
-            ip_rx_axis_tready = 1'b1;
-            if(ip_rx_axis.tvalid & ip_rx_axis_tready)begin 
-                recv_ip_next = ip_rx_axis.tlast ? RECV_IP_HEADER : RECV_IP_DROP;
+            ip_rx_axis_tready_i = 1'b1;
+            if(ip_rx_axis_tvalid & ip_rx_axis_tready_i)begin 
+                recv_ip_next = ip_rx_axis_tlast ? RECV_IP_HEADER : RECV_IP_DROP;
             end
         end
 
@@ -404,8 +414,8 @@ always_ff @(posedge clk)begin
 end
 //------------------------------------------------------------------
 // Output FIFO / registered output: decouples the decoder from the consumer
-// handshake (udp_rx_axis.tready) and adds one stage of elasticity.
-// ip_rx_axis.tready follows out_fifo_full, so the input backpressure of the
+// handshake (udp_rx_axis_tready) and adds one stage of elasticity.
+// ip_rx_axis_tready follows out_fifo_full, so the input backpressure of the
 // consumer is propagated straight back to the ethernet receive path.
 //------------------------------------------------------------------
 (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
@@ -418,7 +428,7 @@ logic         out_fifo_eop[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
 logic         out_fifo_tuser[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
 
 always_ff @(posedge clk) begin
-    ip_rx_axis_tvalid_reg <= ip_rx_axis_tvalid_reg && !udp_rx_axis.tready;
+    ip_rx_axis_tvalid_reg <= ip_rx_axis_tvalid_reg && !udp_rx_axis_tready;
 
     if (!out_fifo_full && ip_rx_axis_tvalid_init) begin
         out_fifo_wdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ip_rx_axis_tdata_init;
@@ -428,7 +438,7 @@ always_ff @(posedge clk) begin
         out_fifo_wr_ptr_reg <= out_fifo_wr_ptr_reg + 1;
     end
 
-    if (!out_fifo_empty && (!ip_rx_axis_tvalid_reg || udp_rx_axis.tready)) begin
+    if (!out_fifo_empty && (!ip_rx_axis_tvalid_reg || udp_rx_axis_tready)) begin
         ip_rx_axis_tdata_reg  <= out_fifo_wdata[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
         ip_rx_axis_tkeep_reg  <= out_fifo_wstrb[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
         ip_rx_axis_tlast_reg  <= out_fifo_eop[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];
@@ -448,11 +458,11 @@ always_ff @(posedge clk) begin
     end
 end
 
-assign udp_rx_axis.tdata  = ip_rx_axis_tdata_reg;
-assign udp_rx_axis.tkeep  = ip_rx_axis_tkeep_reg;
-assign udp_rx_axis.tlast  = ip_rx_axis_tlast_reg;
-assign udp_rx_axis.tvalid = ip_rx_axis_tvalid_reg;
-assign udp_rx_axis.tuser  = ip_rx_axis_tuser_reg;
+assign udp_rx_axis_tdata  = ip_rx_axis_tdata_reg;
+assign udp_rx_axis_tkeep  = ip_rx_axis_tkeep_reg;
+assign udp_rx_axis_tlast  = ip_rx_axis_tlast_reg;
+assign udp_rx_axis_tvalid = ip_rx_axis_tvalid_reg;
+assign udp_rx_axis_tuser  = ip_rx_axis_tuser_reg;
 
 endmodule
 

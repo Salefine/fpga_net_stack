@@ -19,8 +19,14 @@
 `timescale 1ns / 1ps
 `default_nettype none
 
+`include "define.svh"
+
 `define TCP_ECHO_TEST 1
 module fpga#(
+    // transport protocol: "UDP" or "TCP"
+    parameter STACK   = "TCP",
+    // include the ICMP echo responder
+    parameter ICMP_EN = 1,
     parameter COUNT = 1
 )(
     input wire clk_250mhz_p,
@@ -38,8 +44,6 @@ module fpga#(
     output wire [COUNT-1:0] gt_txp_out,
     output wire [COUNT-1:0] gt_txn_out
 );
-localparam UDP = 0;
-localparam TCP = 1;
 
 assign  qsfp0_lpmode = 1'b0	;
 assign  qsfp0_resetl_ls = 1'b1;
@@ -348,102 +352,74 @@ always @(posedge clk_156mhz_int) begin
     end
 end
 
-generate 
-    if(TCP == 1) begin:tcp_stack
-        tcp_stack_top tcp_stack_inst (
-            //------------------- Clocks and resets ---------------//
-            .clk(clk_156mhz_int),
-            .rst(rst_156mhz_int),
-            //------------------- MAC interface -------------------//
-            .mac_rx_axis_tdata   (mac_fifo_rx_axis_tdata ),
-            .mac_rx_axis_tkeep   (mac_fifo_rx_axis_tkeep ),
-            .mac_rx_axis_tvalid  (mac_fifo_rx_axis_tvalid),
-            .mac_rx_axis_tready  (mac_fifo_rx_axis_tready),
-            .mac_rx_axis_tlast   (mac_fifo_rx_axis_tlast ),
-            .mac_rx_axis_tuser   (mac_fifo_rx_axis_tuser ),
-            
-            .mac_tx_axis_tdata   (mac_fifo_tx_axis_tdata ),
-            .mac_tx_axis_tkeep   (mac_fifo_tx_axis_tkeep ),
-            .mac_tx_axis_tvalid  (mac_fifo_tx_axis_tvalid),
-            .mac_tx_axis_tready  (mac_fifo_tx_axis_tready),
-            .mac_tx_axis_tlast   (mac_fifo_tx_axis_tlast ),
-            .mac_tx_axis_tuser   (mac_fifo_tx_axis_tuser ),
-            //------------------- TCP interface -------------------//
-            .app_tx_axis_tdata  (app_tx_axis_tdata ),
-            .app_tx_axis_tkeep  (app_tx_axis_tkeep ),
-            .app_tx_axis_tvalid (app_tx_axis_tvalid),
-            .app_tx_axis_tlast  (app_tx_axis_tlast ),
-            .app_tx_axis_tready (app_tx_axis_tready),
-            
-        	.app_rx_axis_tdata  (app_rx_axis_tdata ),
-            .app_rx_axis_tkeep  (app_rx_axis_tkeep ),
-            .app_rx_axis_tvalid (app_rx_axis_tvalid),
-            .app_rx_axis_tlast  (app_rx_axis_tlast ),
-            .app_rx_axis_tuser  (),
-            .app_rx_axis_tready (app_rx_axis_tready),
-            //------------------- Configuration -------------------//
-            .desc_axis_tvalid   (desc_axis_tvalid),
-            .desc_axis_tready   (desc_axis_tready),
-            .configuration_done (configuration_done),
-            .src_ip_addr        (local_ip_addr),
-            .gateway_ip_addr    (gateway_ip_addr),
-            .subnet_mask        (subnet_mask),
-            .tcp_linkup          (tcp_linkup),
-            .dst_ip_addr        (dst_ip_addr),
-            .src_mac_addr       (local_mac_addr),
-            .tcp_src_port       (local_tcp_port),
-            .tcp_dst_port       (dst_tcp_port)
-        );
-    end 
-    else if(UDP == 1)begin:udp_stack
-        udp_stack_top udp_stack_inst (
-            //------------------- Clocks and resets ---------------//
-            .clk(clk_156mhz_int),
-            .rst(rst_156mhz_int),
+//===========================================================================
+// network stack: STACK selects UDP or TCP, ICMP_EN adds the ICMP responder
+//===========================================================================
+wire stack_is_tcp = (STACK == "TCP" || STACK == "tcp");
 
-            //------------------- MAC interface -------------------//
-            .mac_rx_axis_tdata   (mac_fifo_rx_axis_tdata ),
-            .mac_rx_axis_tkeep   (mac_fifo_rx_axis_tkeep ),
-            .mac_rx_axis_tvalid  (mac_fifo_rx_axis_tvalid),
-            .mac_rx_axis_tready  (mac_fifo_rx_axis_tready),
-            .mac_rx_axis_tlast   (mac_fifo_rx_axis_tlast ),
-            .mac_rx_axis_tuser   (mac_fifo_rx_axis_tuser ),
+// port wiring preserved from the former per protocol instances: TCP takes the
+// ports from the VIO, UDP keeps the fixed 5000/5001 pair
+wire [15:0] stack_local_port = stack_is_tcp ? local_tcp_port : 16'h5000;
+wire [15:0] stack_dst_port   = stack_is_tcp ? dst_tcp_port   : 16'h5001;
 
-            .mac_tx_axis_tdata   (mac_fifo_tx_axis_tdata ),
-            .mac_tx_axis_tkeep   (mac_fifo_tx_axis_tkeep ),
-            .mac_tx_axis_tvalid  (mac_fifo_tx_axis_tvalid),
-            .mac_tx_axis_tready  (mac_fifo_tx_axis_tready),
-            .mac_tx_axis_tlast   (mac_fifo_tx_axis_tlast ),
-            .mac_tx_axis_tuser   (mac_fifo_tx_axis_tuser ),
+axis_if #(.DATA_WIDTH(64)) app_rx_axis_if ();
+axis_if #(.DATA_WIDTH(64)) app_tx_axis_if ();
+axis_if #(.DATA_WIDTH(64)) mac_tx_axis_if ();
+axis_if #(.DATA_WIDTH(64)) mac_rx_axis_if ();
 
-            //------------------- UDP interface -------------------//
-            .app_tx_axis_tdata  (app_tx_axis_tdata ),
-            .app_tx_axis_tkeep  (app_tx_axis_tkeep ),
-            .app_tx_axis_tvalid (app_tx_axis_tvalid),
-            .app_tx_axis_tlast  (app_tx_axis_tlast ),
-            .app_tx_axis_tready (app_tx_axis_tready),
+// application side: send_axis echo generator <-> stack
+assign app_tx_axis_if.tdata  = app_tx_axis_tdata;
+assign app_tx_axis_if.tkeep  = app_tx_axis_tkeep;
+assign app_tx_axis_if.tvalid = app_tx_axis_tvalid;
+assign app_tx_axis_if.tlast  = app_tx_axis_tlast;
+assign app_tx_axis_tready    = app_tx_axis_if.tready;
 
-        	.app_rx_axis_tdata  (app_rx_axis_tdata ),
-            .app_rx_axis_tkeep  (app_rx_axis_tkeep ),
-            .app_rx_axis_tvalid (app_rx_axis_tvalid),
-            .app_rx_axis_tlast  (app_rx_axis_tlast ),
-            .app_rx_axis_tuser  (),
-            .app_rx_axis_tready (app_rx_axis_tready),
+assign app_rx_axis_tdata     = app_rx_axis_if.tdata;
+assign app_rx_axis_tkeep     = app_rx_axis_if.tkeep;
+assign app_rx_axis_tvalid    = app_rx_axis_if.tvalid;
+assign app_rx_axis_tlast     = app_rx_axis_if.tlast;
+assign app_rx_axis_if.tready = app_rx_axis_tready;
 
-            //------------------- Configuration -------------------//
-            .desc_axis_tvalid   (desc_axis_tvalid),
-            .desc_axis_tready   (desc_axis_tready),
-            .configuration_done (configuration_done),
-            .src_ip_addr        (local_ip_addr),
-            .gateway_ip_addr    (gateway_ip_addr),
-            .subnet_mask        (subnet_mask),
-            .dst_ip_addr        (dst_ip_addr),
-            .src_mac_addr       (local_mac_addr),
-            .udp_src_port       (16'h5000),
-            .udp_dst_port       (16'h5001)
-        ); 
-    end
-endgenerate
+// wire side: MAC FIFO <-> stack
+assign mac_rx_axis_if.tdata    = mac_fifo_rx_axis_tdata;
+assign mac_rx_axis_if.tkeep    = mac_fifo_rx_axis_tkeep;
+assign mac_rx_axis_if.tvalid   = mac_fifo_rx_axis_tvalid;
+assign mac_rx_axis_if.tlast    = mac_fifo_rx_axis_tlast;
+assign mac_rx_axis_if.tuser    = mac_fifo_rx_axis_tuser;
+assign mac_fifo_rx_axis_tready = mac_rx_axis_if.tready;
+
+assign mac_fifo_tx_axis_tdata  = mac_tx_axis_if.tdata;
+assign mac_fifo_tx_axis_tkeep  = mac_tx_axis_if.tkeep;
+assign mac_fifo_tx_axis_tvalid = mac_tx_axis_if.tvalid;
+assign mac_fifo_tx_axis_tlast  = mac_tx_axis_if.tlast;
+assign mac_fifo_tx_axis_tuser  = mac_tx_axis_if.tuser;
+assign mac_tx_axis_if.tready   = mac_fifo_tx_axis_tready;
+
+fpga_stack_top #(
+    .STACK   (STACK  ),
+    .ICMP_EN (ICMP_EN)
+) stack_inst (
+    .clk                (clk_156mhz_int),
+    .rst                (rst_156mhz_int),
+
+    .desc_axis_tvalid   (desc_axis_tvalid),
+    .desc_axis_tready   (desc_axis_tready),
+    .configuration_done (configuration_done),
+
+    .local_ip_addr      (local_ip_addr),
+    .gateway_ip_addr    (gateway_ip_addr),
+    .subnet_mask        (subnet_mask),
+    .dst_ip_addr        (dst_ip_addr),
+    .local_mac_addr     (local_mac_addr),
+    .local_port         (stack_local_port),
+    .dst_port           (stack_dst_port),
+    .link_up            (tcp_linkup),
+
+    .app_rx_axis        (app_rx_axis_if),
+    .app_tx_axis        (app_tx_axis_if),
+    .mac_tx_axis        (mac_tx_axis_if),
+    .mac_rx_axis        (mac_rx_axis_if)
+);
 
 
 /*

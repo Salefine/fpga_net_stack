@@ -11,6 +11,13 @@
  * |---------------|-------------|------------------|------------------------|
  * |               |   v1.0      |    zzhi          | icmp receive           |
  * |---------------|-------------|------------------|------------------------|
+ * |   2026-12-01  |   v1.1      |                  | 1. 校验和折叠覆盖整拍  |
+ * |               |             |                  |    (512bit下不再只看前  |
+ * |               |             |                  |    8字节)              |
+ * |               |             |                  | 2. 折叠树分3级寄存,    |
+ * |               |             |                  |    322MHz下无多输入     |
+ * |               |             |                  |    组合加法链          |
+ * |---------------|-------------|------------------|------------------------|
  * 
  * @copyright Copyright (c) 2025 zzhi
  * ***************************************************************************/
@@ -43,11 +50,17 @@ module icmp_rx#(
 );
 
 reg [3:0]   checksum_count = 0;
+reg [15:0]  checksum_total = 16'h0000;
 reg [15:0]  checksum_payload [0 : ICMP_RX_TKEEP_WIDTH / 2 - 1];
 reg [15:0]  checksum_tmpload [0 : ICMP_RX_TKEEP_WIDTH / 2 - 1];
-reg [15:0]  checksum         [0 : ICMP_RX_TKEEP_WIDTH / 2 - 1];
+
+// 校验和折叠树: 逐级寄存, 避免在322MHz下形成多输入的组合加法链.
+// 第一级在进入RECV_GOOD那一拍触发, 之后各级每拍推进一级,
+// checksum_total在第CKS_READY_COUNT拍有效.
+localparam  CKS_READY_COUNT = 3;
 
 integer i;
+integer k;
 
 reg     icmp_payload_wren   =   0;
 wire    icmp_payload_rden   ;
@@ -110,10 +123,10 @@ always @(*) begin
         end
 
         RECV_GOOD : begin
-           if ((checksum_count == 2) && checksum[2] == 16'hffff) begin
+           if ((checksum_count == CKS_READY_COUNT) && (checksum_total == 16'hffff)) begin
                 icmp_recv_next_state = SEND_HEADER; 
            end
-           else if ((checksum_count == 2) && (checksum[2] != 16'hffff)) begin
+           else if ((checksum_count == CKS_READY_COUNT) && (checksum_total != 16'hffff)) begin
                 icmp_recv_next_state = FRAME_BAD;
            end
            else begin
@@ -298,36 +311,68 @@ always @(posedge rx_axis_aclk) begin
 end
 
 /************************************************************************
- *The five-layer additive tree alleviates timing pressure and 
- * is used to calculate the final 16-bit checksum
+ * The ICMP checksum covers the whole message, i.e. every 16 bit word of the
+ * beat.  It is accumulated per lane in checksum_payload[], so the final sum
+ * has to fold all ICMP_RX_TKEEP_WIDTH/2 words: at 512 bit the message no
+ * longer fits into the first eight bytes of a beat.
+ *
+ * The fold is pipelined (32 -> 16 -> 8 -> fold) so that no stage spans a
+ * 32-term adder chain, which would not close at the 322 MHz of a 100G link.
+ * checksum_total is valid CKS_READY_COUNT cycles after RECV_GOOD is entered.
  ***********************************************************************/
-localparam HALF_WIDTH = ICMP_RX_TKEEP_WIDTH >> 1;
-localparam STAGE_NUM  = $clog2(HALF_WIDTH - 1);
-//integer k;
+localparam HALF_WIDTH = ICMP_RX_TKEEP_WIDTH >> 1;   // 32 @512 bit, 4 @64 bit
+localparam RED1_WIDTH = HALF_WIDTH >> 1;            // 16 / 2
+localparam RED2_WIDTH = RED1_WIDTH >> 1;            //  8 / 1
+
+reg [15:0] cks_r1 [0 : RED1_WIDTH - 1];
+reg [15:0] cks_r2 [0 : RED2_WIDTH - 1];
+
+reg  recv_good_d = 1'b0;
+wire cks_start   = (icmp_recv_state == RECV_GOOD) && !recv_good_d;
+
+function automatic [15:0] cks_fold;
+    reg [31:0] acc;
+    reg [16:0] fold;
+    begin
+        acc = 32'd0;
+        for (k = 0; k < RED2_WIDTH; k = k + 1)
+            acc = acc + {16'd0, cks_r2[k]};
+        // one's complement fold of the accumulated sum
+        fold = {1'b0, acc[15:0]} + {1'b0, acc[31:16]};
+        cks_fold = fold[16] ? (fold[15:0] + 16'd1) : fold[15:0];
+    end
+endfunction
 
 always @(posedge rx_axis_aclk) begin
     if (~rx_axis_aresetn) begin
-        for (i = 0; i < 32; i = i + 1)
-            checksum[i] <= 0;
+        recv_good_d    <= 1'b0;
+        checksum_total <= 16'h0000;
+        checksum_count <= 4'd0;
+        for (k = 0; k < RED1_WIDTH; k = k + 1)
+            cks_r1[k] <= 16'h0000;
+        for (k = 0; k < RED2_WIDTH; k = k + 1)
+            cks_r2[k] <= 16'h0000;
     end
-    else if (icmp_recv_state == RECV_GOOD) begin
-        //stage 1  0~15
-        for (i = 0; i < 2 ; i = i + 1) begin
-            checksum[i]     <= checksum_gen(checksum_payload[2 * i], checksum_payload[2 * i + 1]);
+    else begin
+        recv_good_d <= (icmp_recv_state == RECV_GOOD);
+
+        // stage 1: pairs of per-lane totals, single shot per frame
+        if (cks_start) begin
+            for (k = 0; k < RED1_WIDTH; k = k + 1)
+                cks_r1[k] <= checksum_gen(checksum_payload[2*k], checksum_payload[2*k+1]);
         end
 
-        for (i = 0; i < 1 ; i = i + 1) begin
-            checksum[2]     <= checksum_gen(checksum[0], checksum[1]);
-        end       
-        
-        checksum_count <= checksum_count + 1;
+        // stage 2: pairs of stage 1 results (idempotent while RECV_GOOD holds)
+        for (k = 0; k < RED2_WIDTH; k = k + 1)
+            cks_r2[k] <= checksum_gen(cks_r1[2*k], cks_r1[2*k+1]);
 
-    end
-    else if (icmp_recv_state == RECV_HEADER) begin
-        for (i = 0; i < HALF_WIDTH; i = i + 1)
-            checksum[i] <= 0;
+        // stage 3: registered fold of the remaining words
+        checksum_total <= cks_fold();
 
-        checksum_count <= 0;
+        if (icmp_recv_state == RECV_GOOD)
+            checksum_count <= checksum_count + 4'd1;
+        else if (icmp_recv_state == RECV_HEADER)
+            checksum_count <= 4'd0;
     end
 end
 

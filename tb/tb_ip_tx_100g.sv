@@ -49,8 +49,19 @@ ip_tx_100g dut (
     .dst_ip_addr  (dst_ip_addr ),
     .clk          (clk         ),
     .rst          (rst         ),
-    .udp_tx_axis  (udp_tx_if  ),
-    .ip_tx_axis   (ip_tx_if   )
+    .udp_tx_axis_tdata (udp_tx_if.tdata),
+    .udp_tx_axis_tkeep (udp_tx_if.tkeep),
+    .udp_tx_axis_tvalid (udp_tx_if.tvalid),
+    .udp_tx_axis_tlast (udp_tx_if.tlast),
+    .udp_tx_axis_tuser (udp_tx_if.tuser),
+    .udp_tx_axis_tready (udp_tx_if.tready),
+
+    .ip_tx_axis_tdata (ip_tx_if.tdata),
+    .ip_tx_axis_tkeep (ip_tx_if.tkeep),
+    .ip_tx_axis_tvalid (ip_tx_if.tvalid),
+    .ip_tx_axis_tlast (ip_tx_if.tlast),
+    .ip_tx_axis_tuser (ip_tx_if.tuser),
+    .ip_tx_axis_tready (ip_tx_if.tready)
 );
 
 //---------------------------------------------------------------------------

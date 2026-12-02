@@ -97,8 +97,19 @@ udp_tx_100g dut (
     .configure_done (configure_done),
     .clk            (clk),
     .rst            (rst),
-    .app_tx_axis_if (app_tx_if),
-    .udp_tx_axis_if (udp_tx_if)
+    .app_tx_axis_tdata (app_tx_if.tdata),
+    .app_tx_axis_tkeep (app_tx_if.tkeep),
+    .app_tx_axis_tvalid (app_tx_if.tvalid),
+    .app_tx_axis_tlast (app_tx_if.tlast),
+    .app_tx_axis_tuser (app_tx_if.tuser),
+    .app_tx_axis_tready (app_tx_if.tready),
+
+    .udp_tx_axis_tdata (udp_tx_if.tdata),
+    .udp_tx_axis_tkeep (udp_tx_if.tkeep),
+    .udp_tx_axis_tvalid (udp_tx_if.tvalid),
+    .udp_tx_axis_tlast (udp_tx_if.tlast),
+    .udp_tx_axis_tuser (udp_tx_if.tuser),
+    .udp_tx_axis_tready (udp_tx_if.tready)
 );
 
 //---------------------------------------------------------------------------

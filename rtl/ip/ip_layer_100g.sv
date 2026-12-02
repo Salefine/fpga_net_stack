@@ -33,14 +33,37 @@ module ip_layer_100g(
     output  wire [15:0]  ip_type,            // protocol number of the current frame
     output  wire [15:0]  ip_payload_len,     // total_length - IHL*4
 
+    /* complete IP packets to the ethernet TX arbiter (standard axi4-stream) */
+    output wire  [511:0] ip_tx_axis_tdata,
+    output wire  [63:0] ip_tx_axis_tkeep,
+    output wire        ip_tx_axis_tvalid,
+    output wire        ip_tx_axis_tlast,
+    output wire        ip_tx_axis_tuser,
+    input  wire        ip_tx_axis_tready,
+
+    /* IP packets from the ethertype demux */
+    input  wire  [511:0] ip_rx_axis_tdata,
+    input  wire  [63:0] ip_rx_axis_tkeep,
+    input  wire        ip_rx_axis_tvalid,
+    input  wire        ip_rx_axis_tlast,
+    input  wire        ip_rx_axis_tuser,
+    output wire        ip_rx_axis_tready,
+
+    /* transport payload to the protocol demux */
+    output wire  [511:0] udp_rx_axis_tdata,
+    output wire  [63:0] udp_rx_axis_tkeep,
+    output wire        udp_rx_axis_tvalid,
+    output wire        udp_rx_axis_tlast,
+    output wire        udp_rx_axis_tuser,
+    input  wire        udp_rx_axis_tready,
+
     /* transport payload from the TX arbiter */
-    axis_if.master ip_tx_axis,
-    /* IP packets from the ethertype demux (ethertype 0x0800) */
-    axis_if.slave  ip_rx_axis,
-    /* transport payload + metadata to the protocol demux */
-    axis_if.master udp_rx_axis,
-    /* complete IP packets to the ethernet TX arbiter */
-    axis_if.slave  udp_tx_axis
+    input  wire  [511:0] udp_tx_axis_tdata,
+    input  wire  [63:0] udp_tx_axis_tkeep,
+    input  wire        udp_tx_axis_tvalid,
+    input  wire        udp_tx_axis_tlast,
+    input  wire        udp_tx_axis_tuser,
+    output wire        udp_tx_axis_tready
 );
 
 ip_tx_100g ip_tx_inst(
@@ -51,8 +74,21 @@ ip_tx_100g ip_tx_inst(
     .clk(clk),
     .rst(rst),
 
-    .udp_tx_axis(udp_tx_axis),
-    .ip_tx_axis(ip_tx_axis)
+    /* transport payload (standard axi4-stream) */
+    .udp_tx_axis_tdata(udp_tx_axis_tdata),
+    .udp_tx_axis_tkeep(udp_tx_axis_tkeep),
+    .udp_tx_axis_tvalid(udp_tx_axis_tvalid),
+    .udp_tx_axis_tlast(udp_tx_axis_tlast),
+    .udp_tx_axis_tuser(udp_tx_axis_tuser),
+    .udp_tx_axis_tready(udp_tx_axis_tready),
+
+    /* complete ip packets to the ethernet tx arbiter */
+    .ip_tx_axis_tdata(ip_tx_axis_tdata),
+    .ip_tx_axis_tkeep(ip_tx_axis_tkeep),
+    .ip_tx_axis_tvalid(ip_tx_axis_tvalid),
+    .ip_tx_axis_tlast(ip_tx_axis_tlast),
+    .ip_tx_axis_tuser(ip_tx_axis_tuser),
+    .ip_tx_axis_tready(ip_tx_axis_tready)
 
 );
 
@@ -66,8 +102,21 @@ ip_rx_100g ip_rx_inst(
     .clk(clk),
     .rst(rst),  	
 
-    .ip_rx_axis (ip_rx_axis),		
-    .udp_rx_axis(udp_rx_axis)
+    /* ip packets from the ethertype demux */
+    .ip_rx_axis_tdata(ip_rx_axis_tdata),
+    .ip_rx_axis_tkeep(ip_rx_axis_tkeep),
+    .ip_rx_axis_tvalid(ip_rx_axis_tvalid),
+    .ip_rx_axis_tlast(ip_rx_axis_tlast),
+    .ip_rx_axis_tuser(ip_rx_axis_tuser),
+    .ip_rx_axis_tready(ip_rx_axis_tready),
+
+    /* transport payload to the protocol demux */
+    .udp_rx_axis_tdata(udp_rx_axis_tdata),
+    .udp_rx_axis_tkeep(udp_rx_axis_tkeep),
+    .udp_rx_axis_tvalid(udp_rx_axis_tvalid),
+    .udp_rx_axis_tlast(udp_rx_axis_tlast),
+    .udp_rx_axis_tuser(udp_rx_axis_tuser),
+    .udp_rx_axis_tready(udp_rx_axis_tready)
 );
 
 endmodule
